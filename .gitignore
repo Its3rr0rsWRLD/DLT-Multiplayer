@@ -1,0 +1,7 @@
+.env
+**/.env
+DLTHelper/src/webhook.h
+release/
+*.log
+DLT_Data/
+*.zip
