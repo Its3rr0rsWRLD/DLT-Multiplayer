@@ -1,5 +1,5 @@
--- Dependencies: DLT_Multiplayer needs the Mod Menu (DLT_ModSettings).
--- A copy ships inside this mod (bundled\DLT_ModSettings). If the Mod Menu is missing at startup
+-- Dependencies: DLT_Multiplayer needs the Mod Manager (DLT_ModSettings).
+-- A copy ships inside this mod (bundled\DLT_ModSettings). If the Mod Manager is missing at startup
 -- it is installed automatically and a popup on the main menu lets the player keep or remove both.
 local Core = require("DLT.core")
 local UI = require("DLT.ui")
@@ -113,8 +113,8 @@ function D.showPopup(onRemove)
         local s = UI.add(v, t)
         return s
     end
-    line("Mod Menu required", 52, COL.white)
-    UI.pad(line("Multiplayer needs the Mod Menu mod, so we installed it for you. Restart the game once to finish setting it up.",
+    line("Mod Manager required", 52, COL.white)
+    UI.pad(line("Multiplayer needs the Mod Manager mod, so we installed it for you. Restart the game once to finish setting it up.",
         26, COL.white), 0, 14, 0, 6)
     UI.pad(line("Don't want them? You can remove both mods instead.", 20, COL.dim), 0, 0, 0, 28)
     local row = UI.new(UI.C.HBox, tree)

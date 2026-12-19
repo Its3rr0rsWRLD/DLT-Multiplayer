@@ -134,6 +134,20 @@ end
 function Chat.init(mp)
     MP = mp
     MP.on("chat", onChat)
+    -- test pairs only: dlt_mp_dev_chat <text> sends a chat line as if typed (screenshots, tests)
+    if MP.dev then
+        RegisterConsoleCommandGlobalHandler("dlt_mp_dev_chat", function(_, p)
+            local text = table.concat(p, " ")
+            ExecuteInGameThread(function()
+                if not inSession() or text == "" then return end
+                local me = MP.myName or "You"
+                add(me, text, true)
+                local m = { t = "chat", n = me, s = text }
+                if MP.role == "host" then MP.broadcast(m, true) else MP.send(MP.hostId, m, true) end
+            end)
+            return true
+        end)
+    end
     if not helperKeys() then
         log("chat needs DLTHelper (DLTH_KeyDown): not available, chat off")
         return Chat

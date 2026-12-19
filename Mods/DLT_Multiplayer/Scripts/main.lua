@@ -564,6 +564,7 @@ local function saveDir()
     end
     return savedDirCache or ((os.getenv("LOCALAPPDATA") or "") .. "\\DrugLordTycoon\\Saved\\SaveGames\\")
 end
+MP.saveDir = saveDir
 local function currentSlot()
     local names = {}
     -- the game instance's slot is set when this session loads a save
@@ -1662,6 +1663,10 @@ local function sendPos(gm, t)
     local held = heldNow(gm)
     if held ~= lastHeld or t - heldAt >= 2 then m.held = held; lastHeld = held; heldAt = t end
     if MP.role == "host" then broadcast(m, false) else send(MP.hostId, m, false) end
+    if MP.selfPuppet then -- dev corner camera: my own body is drawn like a partner's
+        MP.selfPos = m
+        pcall(Puppets.push, "self", m)
+    end
     -- out this frame, not with the next frame's pump
     if MP.net and MP.net.flush then pcall(MP.net.flush, MP.net) end
     return true
@@ -1688,6 +1693,10 @@ LoopInGameThreadWithDelay(1, function()
                 pcall(Puppets.setVisible, peer, p.area == area)
             end
         end
+    end
+    if MP.selfPuppet and MP.selfPos then
+        MP.selfPos.held = lastHeld
+        pcall(Puppets.update, "self", MP.myName, MP.selfPos)
     end
 end)
 
@@ -1924,6 +1933,86 @@ RegisterConsoleCommandGlobalHandler("dlt_mp_dev_unlocks", function(_, p)
         end
         local u = readUnlocks(gm)
         for _, name in ipairs(UNLOCK_ARRAYS) do log("unlocks %s = %d", name, #(u[name] or {})) end
+    end)
+    return true
+end)
+
+-- Dev (screenshots): a camera up in a corner looking down at you and the first other player, with your own body
+-- shown as a puppet. dlt_mp_dev_cam corner [side 1|-1] [distance cm] [height cm] | off
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_cam", function(_, p)
+    ExecuteInGameThread(function()
+        local gm, pc = Core.gameManager(), Core.playerController()
+        if not (gm and pc) then return end
+        if p[1] == "off" then
+            pcall(function() pc:SetViewTargetWithBlend(gm, 0.3, 0, 0, false) end)
+            if MP.devCam then pcall(function() MP.devCam:K2_DestroyActor() end); MP.devCam = nil end
+            MP.selfPuppet, MP.selfPos = false, nil
+            pcall(Puppets.remove, "self")
+            log("dev cam off")
+            return
+        end
+        local side, dist, height = tonumber(p[2]) or 1, tonumber(p[3]) or 450, tonumber(p[4]) or 300
+        local l = gm:K2_GetActorLocation()
+        local o = nil
+        for _, peer in pairs(MP.peers) do if peer.pos then o = peer.pos; break end end
+        local mx, my, mz = l.X, l.Y, l.Z
+        local dx, dy = 1, 0
+        if o then
+            mx, my, mz = (l.X + o.x) / 2, (l.Y + o.y) / 2, (l.Z + o.z + 90) / 2
+            local len = math.sqrt((o.x - l.X) ^ 2 + (o.y - l.Y) ^ 2)
+            if len > 1 then dx, dy = (o.x - l.X) / len, (o.y - l.Y) / len end
+        end
+        -- off to one side of the line between the two players, a little behind me, up high
+        local cx = mx - dy * dist * side - dx * dist * 0.35
+        local cy = my + dx * dist * side - dy * dist * 0.35
+        local cz = mz + height
+        if p[1] == "auto" then
+            -- try directions around the players (mostly behind where I face), 35 degrees down onto them; keep the one
+            -- with the most open space, and stop short of any wall or roof on the way
+            local want = tonumber(p[2]) or 450
+            local fy = 0
+            pcall(function() fy = pc:GetControlRotation().Yaw end)
+            local best, bestD = nil, -1
+            for _, off in ipairs({ 0, 25, -25, 50, -50, 75, -75, 110, -110, 180 }) do
+                local yawR = math.rad(fy + 180 + off)
+                local el = math.rad(35)
+                local tx = mx + math.cos(yawR) * math.cos(el) * want
+                local ty = my + math.sin(yawR) * math.cos(el) * want
+                local tz = mz + 60 + math.sin(el) * want
+                local free = want
+                local hit, out
+                pcall(function()
+                    hit, out = Core.ksl():LineTraceSingle(pc, { X = mx, Y = my, Z = mz + 60 }, { X = tx, Y = ty, Z = tz }, 0, false,
+                        { gm }, 0, {}, true, { R = 1, G = 0, B = 0, A = 1 }, { R = 0, G = 1, B = 0, A = 1 }, 0)
+                end)
+                if hit then
+                    pcall(function() free = out.Distance end)
+                    if type(free) ~= "number" then free = 0 end
+                end
+                -- prefer straight behind when it's nearly as open
+                local score = free - math.abs(off) * 0.6
+                if score > bestD then bestD, best = score, { yaw = yawR, el = el, d = math.max(120, math.min(want, free - 45)) } end
+            end
+            cx = mx + math.cos(best.yaw) * math.cos(best.el) * best.d
+            cy = my + math.sin(best.yaw) * math.cos(best.el) * best.d
+            cz = mz + 60 + math.sin(best.el) * best.d
+            mz = mz + 20 -- aim at the bodies, a little above the middle
+            log("dev cam auto: %d cm free (asked %d)", math.floor(best.d), want)
+        end
+        local yaw = math.deg(math.atan(my - cy, mx - cx))
+        local pitch = -math.deg(math.atan(cz - mz, math.sqrt((mx - cx) ^ 2 + (my - cy) ^ 2)))
+        if not MP.devCam or not Core.valid(MP.devCam) then
+            local cls = StaticFindObject("/Script/Engine.CameraActor")
+            local xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = cx, Y = cy, Z = cz }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+            local gps = Core.gameplayStatics()
+            pcall(function() MP.devCam = gps:BeginDeferredActorSpawnFromClass(gm, cls, xf, 1, nil, 0); gps:FinishSpawningActor(MP.devCam, xf, 0) end)
+        end
+        if not Core.valid(MP.devCam) then log("dev cam: spawn failed"); return end
+        pcall(function() MP.devCam:K2_SetActorLocationAndRotation({ X = cx, Y = cy, Z = cz }, { Pitch = pitch, Yaw = yaw, Roll = 0 }, false, {}, false) end)
+        pcall(function() MP.devCam.CameraComponent:SetFieldOfView(80) end)
+        MP.selfPuppet = true
+        pcall(function() pc:SetViewTargetWithBlend(MP.devCam, 0, 0, 0, false) end)
+        log("dev cam at %.0f %.0f %.0f pitch %.0f yaw %.0f", cx, cy, cz, pitch, yaw)
     end)
     return true
 end)
@@ -2209,7 +2298,7 @@ if not S.enabled() then log("disabled in Mods menu") else
         log("panel failed to load: %s", tostring(Panel))
     end
     -- optional modules that plug in through MP.on / MP.send / MP.broadcast and the session callbacks
-    for _, name in ipairs({ "world", "stations", "timesync", "hostonly", "extras", "chat", "inventory" }) do
+    for _, name in ipairs({ "world", "stations", "timesync", "hostonly", "extras", "chat", "inventory", "backup", "devshots" }) do
         local ok, mod = pcall(require, name)
         if ok and type(mod) == "table" then
             MP.modules[#MP.modules + 1] = { name = name, mod = mod }
@@ -2228,7 +2317,7 @@ if not S.enabled() then log("disabled in Mods menu") else
     end
 end
 
--- Mod Menu dependency: install it if missing and tell the player on the main menu.
+-- Mod Manager dependency: install it if missing and tell the player on the main menu.
 local Deps = require("deps")
 Core.onNew("/Game/UI/MainMenu/UI_MainMenu.UI_MainMenu_C", function()
     ExecuteWithDelay(1500, function()

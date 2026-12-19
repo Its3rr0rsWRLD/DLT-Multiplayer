@@ -2733,7 +2733,16 @@ local function ghostFrame()
         PL.fading = #keep > 0 and keep or nil
     end
     for from, R in pairs(PL.remote) do
-        if t - R.at > 6 or not (MP.peers and MP.peers[from]) then
+        if type(R) ~= "table" or type(R.at) ~= "number" then
+            -- not a ghost this code made (crash 2026-12-19 00:38, single player): drop it, touch no actor
+            PL.remote[from] = nil
+            if not X.badGhostLogged then
+                X.badGhostLogged = true
+                local keys = {}
+                if type(R) == "table" then for k in pairs(R) do keys[#keys + 1] = tostring(k) end end
+                log("placing: dropped a malformed ghost entry (key %s, %s: %s)", tostring(from), type(R), table.concat(keys, ","))
+            end
+        elseif t - R.at > 6 or not (MP.peers and MP.peers[from]) then
             remoteEnd(from, "cancel") -- the placer went quiet or left
         elseif R.x and R.cur then
             local k = math.min(1, dt / 0.07)
@@ -3023,6 +3032,7 @@ function World.onSessionStart(role)
     end
 end
 
+function World.isReady() return W.ready == true end
 function World.onJoinerReady(peer)
     MP.send(peer, { t = "w_owners", map = W.owners }, true)
 end
@@ -3094,6 +3104,11 @@ function World.init(mp, s)
             if not okE then log("ease frame error: %s", tostring(errE)) end
         end
         if next(PL.remote) == nil and not PL.fading then return end
+        if not inSession() then -- ghosts only exist in a session; left over outside one: forget, touch nothing
+            if not X.ghostIdleLogged then X.ghostIdleLogged = true; log("placing: ghost state outside a session cleared") end
+            PL.remote, PL.fading = {}, nil
+            return
+        end
         local ok, err = pcall(ghostFrame)
         if not ok then log("ghost frame error: %s", tostring(err)) end
     end)

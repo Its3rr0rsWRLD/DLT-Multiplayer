@@ -2,7 +2,7 @@
 #  - every mod gets its own copy of the DLT library in Scripts\DLT
 #  - DLT_Multiplayer carries a bundled DLT_ModSettings (auto-installed if missing)
 #  - every mod gets manifest.txt (its files, used by "Remove both")
-param([string]$Out, [string[]]$Mods = @('DLT_ModSettings', 'DLT_Multiplayer'))
+param([string]$Out, [string[]]$Mods = @('DLT_ModSettings', 'DLT_Multiplayer'), [switch]$NoBundle)
 $src = 'C:\DLT-mod\src\Mods'
 
 function Write-Manifest($dir) {
@@ -20,7 +20,7 @@ function Build-Mod($name, $dest) {
 foreach ($m in $Mods) {
     $dest = Join-Path $Out $m
     Build-Mod $m $dest
-    if ($m -eq 'DLT_Multiplayer') {
+    if ($m -eq 'DLT_Multiplayer' -and -not $NoBundle) {
         $b = "$dest\bundled\DLT_ModSettings"
         Build-Mod 'DLT_ModSettings' $b
         Write-Manifest $b

@@ -1,23 +1,21 @@
 # DLT Multiplayer
 
-Online co-op for **Drug Lord Tycoon**. Needs [DLT Mod Menu](https://github.com/Its3rr0rsWRLD/DLT-ModMenu) (installed automatically if missing).
-Built on [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v4.0.0.
+Online co-op for **Drug Lord Tycoon**: run your empire with friends over Steam.
+Needs the [DLT Mod Manager](https://github.com/Its3rr0rsWRLD/DLT-ModManager) (the DLT mod loader).
 
+- Host or join with a 6-character lobby code; the host's world loads for everyone, the host is authoritative
 - Shared money, each player keeps their own inventory (saved on the host)
-- The host's world loads for everyone; the host is authoritative
-- Synced items, shelves, plants, watering, stations (one player per dealer board / packaging table / computer)
-- 6-character lobby codes, chat on Enter, bug reports from MODS > Report a bug
+- Synced items, shelves, planters, plants, watering, stations (one player per dealer board / packaging table / computer)
+- Chat on Enter, bug reports from MODS > Report a bug
+- First load of each save offers a backup
 
 ## Install
-Download the zips from [Releases](../../releases) and follow README.txt inside.
-DLT Multiplayer installs the Mod Menu automatically if it's missing.
+Install DLT Mod Loader first, then put `DLT-Multiplayer.dll` in `Drug Lord Tycoon\Mods`. See the release zips' READ ME.
 
 ## Layout
 - `Mods/DLT_Multiplayer`: the multiplayer mod (Lua)
-- `tools/build-release.ps1`: builds both release zips (expects the Mod Menu next to this mod)
-- `Mods/shared/DLT`: shared Lua library, copied into each mod when packaging
 - `DLTHelper`: small UE4SS C++ mod (property text export/import for item data, key input, bug reports)
-- `tools`: packaging scripts
+- `tools`: packaging (`pack-dltmod.py` turns a mod folder into a single mod DLL)
 
 ## Building DLTHelper
 Put `DLTHelper` in `RE-UE4SS/cppmods`, add `add_subdirectory("DLTHelper")` to `cppmods/CMakeLists.txt`, copy
