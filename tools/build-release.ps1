@@ -96,8 +96,10 @@ Online co-op for Drug Lord Tycoon. Shared money, your own inventory, the host's 
 
 REQUIRED: install DLT Mod Manager first (one time). It comes with the DLT Mod Manager, which this mod needs.
 
-$install
-It puts DLT-Multiplayer.dltmod in the game's Mods folder. That's all this mod is.
+HOW TO INSTALL
+--------------
+Close Drug Lord Tycoon, then put Mods\DLT-Multiplayer.dltmod from this zip into the game's Mods folder
+(Steam > right-click Drug Lord Tycoon > Manage > Browse local files > Mods). That's all this mod is.
 
 HOW TO PLAY
 -----------
@@ -165,5 +167,5 @@ Zip 'DLT-Multiplayer' {
     New-Item -ItemType Directory -Force "$r\Mods" | Out-Null
     Copy-Item "$out\DLT-Multiplayer.dltmod" "$r\Mods"
     Set-Content "$r\READ ME.txt" $mpReadme -Encoding UTF8
-    Set-Content "$r\Install.bat" $installBat -Encoding ASCII
+    # no Install.bat in the Multiplayer zip (user 2026-12-19): it's one file to drop in Mods
 }
