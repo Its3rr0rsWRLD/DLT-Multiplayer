@@ -1102,7 +1102,9 @@ end
         if not P or #P == 0 or gameAdd == false or not handsEmpty() then return end
         X.pendingShelf = {}
         for _, p in ipairs(P) do
-            if valid(p.sec) and valid(p.a) and now() - p.at < 60 then
+            -- (no time limit: it gave up after 60 s, so items put while the partner held something for a minute
+            -- never showed in his shelf menu - Owen 2026-12-19 18:50:29, 21 harvested weeds, menu empty)
+            if valid(p.sec) and valid(p.a) then
                 local inSec = false
                 pcall(function() local s = p.a.ShelfSection; inSec = s ~= nil and s:IsValid() and addr(s) == addr(p.sec) end)
                 local listed = false
@@ -1783,10 +1785,21 @@ local function appear(kind)
             W.alias[op.tmp] = nid
             return { k = kind, id = nid, c = op.c, x = op.x, e = op.e, s = op.s, tmp = op.tmp, v = op.v, was = op.was }
         end,
-        broadcast = function(op)
+        broadcast = function(op, ctx)
             if op.tmp and W.reg[op.tmp] then rebind(op.tmp, op.id); return end
             local e = W.reg[op.id]
             if e and valid(e.a) then relocate(op.id, e, op); return end
+            if ctx and ctx.own then
+                -- My own drop/put, confirmed after I already picked the item up again (drop -> take within the
+                -- round trip): it is in my hands, NOT on the floor. Spawning it here made a copy only I could see
+                -- (Owen's 3 watering cans, 2026-12-19 18:46:57). Just learn its real id for my pending take.
+                if op.tmp then
+                    W.alias[op.tmp] = op.id
+                    for ad, was in pairs(W.carriedId or {}) do if was == op.tmp then W.carriedId[ad] = op.id end end
+                end
+                log("%s %s (mine, confirmed): already back in my hands, nothing spawned", kind, tostring(op.id))
+                return
+            end
             local a, why = materialize(op.id, op)
             if not a then log("%s %s not shown here: %s", kind, op.id, tostring(why)) end
         end,
@@ -1829,7 +1842,8 @@ Act.define("pmove", {
             -- my own move, confirmed: only correct it if the owner put it somewhere else (e.g. section was full)
             if ctx.own and locKey(type(op.s) == "table" and op.s or "floor") == e.lk then return end
             relocate(op.id, e, op)
-        elseif op.c then
+        elseif op.c and not ctx.own then
+            -- (my own move of an item I've since picked up again: it is in my hands, no copy here)
             materialize(op.id, op)
         end
     end,
@@ -2268,6 +2282,11 @@ local function diff(safety)
                     Act.run(s and "put" or "drop", args, a)
                     if not s then watch(nid) end
                 end
+            elseif not W.reg[id] then
+                -- stale address entry (its id was unbound/rebound by an op this tick): forget it, next tick sees the
+                -- actor as new. (This was a tick error on Owen's side, 2026-12-19 18:47:41: the rest of that tick -
+                -- takes included - never ran.)
+                W.byAddr[ad] = nil
             else
                 local e = W.reg[id]
                 if e.lk ~= lk then

@@ -290,6 +290,17 @@ local function plantRule(a, g, p)
         if valid(w) then
             if w.bVisible ~= true then w:SetVisibility(true, false); fixed = true end
             if w.bHiddenInGame == true then w:SetHiddenInGame(false, false); fixed = true end
+            -- The real cause of the invisible plants (2026-12-19 18:53): a pot planted on another machine gets its
+            -- plant mesh shrunk to 1% here (no half-grown flash before the seed, see K.plot.apply). Only the
+            -- planter's own grow timeline scales it back up, so on everyone else - and through readVis, on the
+            -- owner too - the plant stayed 1% (visible, harvestable, but too small to see). Past the seed stage
+            -- the mesh is never left near zero: grown = full size, growing = its growth.
+            local sc = w.RelativeScale3D
+            if sc and (tonumber(sc.X) or 1) < 0.05 then
+                local f = (g == 2) and 1.0 or math.max(0.15, math.min(1.0, p))
+                w:SetRelativeScale3D({ X = f, Y = f, Z = f })
+                fixed = true
+            end
         end
         if fixed then
             for _, fn in ipairs(PLOT_REFRESH) do pcall(function() a[fn](a) end) end
