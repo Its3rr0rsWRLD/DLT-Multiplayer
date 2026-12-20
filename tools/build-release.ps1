@@ -169,3 +169,6 @@ Zip 'DLT-Multiplayer' {
     Set-Content "$r\READ ME.txt" $mpReadme -Encoding UTF8
     # no Install.bat in the Multiplayer zip (user 2026-12-19): it's one file to drop in Mods
 }
+# the bare .dltmod files too: attached to the GitHub release, the in-game "Update now" downloads them
+Copy-Item "$out\*.dltmod" $rel -Force
+Get-ChildItem $rel -Filter *.dltmod | ForEach-Object { "{0}  {1:N1} MB" -f $_.FullName, ($_.Length / 1MB) }

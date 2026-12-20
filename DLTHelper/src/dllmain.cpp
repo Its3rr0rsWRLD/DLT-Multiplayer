@@ -35,7 +35,7 @@ using namespace RC::Unreal;
 
 namespace
 {
-    constexpr int64_t DLTH_VERSION = 4; // 2: DLTH_KeyDown, 3: DLTH_Report, 4: DLTH_SteamJoin + DLTH_Fetch
+    constexpr int64_t DLTH_VERSION = 5; // 2: DLTH_KeyDown, 3: DLTH_Report, 4: DLTH_SteamJoin + DLTH_Fetch, 5: DLTH_Download + DLTH_Restart
 
     std::wstring widen(std::string_view s)
     {
@@ -390,9 +390,177 @@ namespace
         return 2;
     }
 
+    // ---------------------------------------------------------------- in-game mod updates (v5)
+    // DLTH_Download(repo, assetId, fileName, size) -> slot | nil, why
+    //   Downloads one release asset of the DLT mod repos (api.github.com/repos/Its3rr0rsWRLD/DLT-<x>/releases/assets/<id>,
+    //   GitHub redirects it to its download host) into <game>\Mods\<fileName>.part, checks the size and the .dltmod
+    //   trailer, then replaces <game>\Mods\<fileName>. Only "DLT-<letters>.dltmod" names, only that GitHub account.
+    // DLTH_DownloadResult(slot) -> nil while running | ok (bool), message
+    // DLTH_Restart() -> true | nil, why: starts this game exe again with the same command line (the new process's
+    //   DLT Loader waits for this one to exit before it installs the new files); Lua then quits the game.
+    struct Download { int state = 1; bool ok = false; std::string msg; };
+    std::mutex g_dl_mx;
+    std::map<int, Download> g_dls;
+    int g_dl_next = 1;
+
+    std::wstring game_root()
+    {
+        wchar_t exe[MAX_PATH * 2]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+        std::wstring p = exe; // ...\Drug Lord Tycoon\DrugLordTycoon\Binaries\Win64\X.exe
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto k = p.find_last_of(L"\\/");
+            if (k == std::wstring::npos) return {};
+            p.resize(k);
+        }
+        return p;
+    }
+
+    bool ok_name(const std::string& s, const char* prefix, const char* suffix)
+    {
+        const size_t lp = strlen(prefix), ls = strlen(suffix);
+        if (s.size() <= lp + ls || s.size() > 64 || s.compare(0, lp, prefix) != 0 || s.compare(s.size() - ls, ls, suffix) != 0) return false;
+        for (size_t i = lp; i < s.size() - ls; ++i) if (!isalpha(static_cast<unsigned char>(s[i]))) return false;
+        return true;
+    }
+
+    void do_download(int slot, std::wstring path, std::wstring file, int64_t want)
+    {
+        bool ok = false;
+        std::string msg;
+        const std::wstring root = game_root();
+        const std::wstring dst = root + L"\\Mods\\" + file, part = dst + L".part";
+        HINTERNET s = WinHttpOpen(L"DLTHelper/5 (DLT mods update)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET c = s ? WinHttpConnect(s, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+        HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+        HANDLE f = INVALID_HANDLE_VALUE;
+        if (root.empty()) msg = "game folder not found";
+        else if (!r) msg = "could not reach GitHub";
+        else
+        {
+            WinHttpSetTimeouts(r, 10000, 10000, 20000, 30000);
+            const wchar_t* hdr = L"Accept: application/octet-stream\r\n"; // the asset itself (302 to GitHub's download host)
+            if (WinHttpSendRequest(r, hdr, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr))
+            {
+                DWORD status = 0, len = sizeof(status);
+                WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &len, WINHTTP_NO_HEADER_INDEX);
+                if (status != 200) msg = "GitHub answered " + std::to_string(status);
+                else
+                {
+                    f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (f == INVALID_HANDLE_VALUE) msg = "could not write to the Mods folder";
+                    else
+                    {
+                        int64_t got = 0;
+                        std::string tail;
+                        DWORD avail = 0;
+                        bool bad = false;
+                        while (WinHttpQueryDataAvailable(r, &avail) && avail > 0)
+                        {
+                            std::string chunk(avail, '\0');
+                            DWORD n = 0;
+                            if (!WinHttpReadData(r, chunk.data(), avail, &n) || n == 0) break;
+                            DWORD w = 0;
+                            if (!WriteFile(f, chunk.data(), n, &w, nullptr) || w != n) { bad = true; msg = "disk write failed"; break; }
+                            got += n;
+                            tail.append(chunk.data(), n);
+                            if (tail.size() > 64) tail.erase(0, tail.size() - 64);
+                            if (got > 96ll * 1024 * 1024) { bad = true; msg = "file too big"; break; }
+                        }
+                        CloseHandle(f);
+                        f = INVALID_HANDLE_VALUE;
+                        if (!bad && want > 0 && got != want) { bad = true; msg = "download incomplete (" + std::to_string(got) + " of " + std::to_string(want) + " bytes)"; }
+                        if (!bad && tail.find("DLTMOD01") == std::string::npos) { bad = true; msg = "not a DLT mod file"; }
+                        if (!bad)
+                        {
+                            if (MoveFileExW(part.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { ok = true; msg = "installed"; }
+                            else msg = "could not replace the old file (" + std::to_string(GetLastError()) + ")";
+                        }
+                        if (!ok) DeleteFileW(part.c_str());
+                    }
+                }
+            }
+            else msg = "download failed (" + std::to_string(GetLastError()) + ")";
+        }
+        if (r) WinHttpCloseHandle(r);
+        if (c) WinHttpCloseHandle(c);
+        if (s) WinHttpCloseHandle(s);
+        std::lock_guard lk(g_dl_mx);
+        auto& d = g_dls[slot];
+        d.state = 2;
+        d.ok = ok;
+        d.msg = msg;
+    }
+
+    int lua_download(const LuaMadeSimple::Lua& lua)
+    {
+        if (lua.get_stack_size() < 4) return push_error(lua, "usage: DLTH_Download(repo, assetId, fileName, size)");
+        if (!lua.is_string()) return push_error(lua, "repo must be a string");
+        std::string repo{lua.get_string()};
+        if (!lua.is_integer()) return push_error(lua, "assetId must be an integer");
+        const int64_t id = lua.get_integer();
+        if (!lua.is_string()) return push_error(lua, "fileName must be a string");
+        std::string file{lua.get_string()};
+        int64_t size = 0;
+        if (lua.is_integer()) size = lua.get_integer();
+        if (!ok_name(repo, "Its3rr0rsWRLD/DLT-", "")) return push_error(lua, "not a DLT mod repository");
+        if (!ok_name(file, "DLT-", ".dltmod")) return push_error(lua, "not a .dltmod file name");
+        if (id <= 0) return push_error(lua, "bad asset id");
+        const std::string path = "/repos/" + repo + "/releases/assets/" + std::to_string(id);
+        int slot;
+        {
+            std::lock_guard lk(g_dl_mx);
+            if (g_dls.size() >= 8) return push_error(lua, "too many downloads");
+            slot = g_dl_next++;
+            g_dls[slot] = Download{};
+        }
+        std::thread(do_download, slot, widen(path), widen(file), size).detach();
+        lua.set_integer(slot);
+        return 1;
+    }
+
+    int lua_download_result(const LuaMadeSimple::Lua& lua)
+    {
+        if (!lua.is_integer()) { lua.set_nil(); return 1; }
+        const int slot = static_cast<int>(lua.get_integer());
+        std::lock_guard lk(g_dl_mx);
+        auto it = g_dls.find(slot);
+        if (it == g_dls.end()) { lua.set_bool(false); lua.set_string("unknown download"); return 2; }
+        if (it->second.state != 2) { lua.set_nil(); return 1; }
+        lua.set_bool(it->second.ok);
+        lua.set_string(it->second.msg);
+        g_dls.erase(it);
+        return 2;
+    }
+
+    int lua_restart(const LuaMadeSimple::Lua& lua)
+    {
+        wchar_t exe[MAX_PATH * 2]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+        std::wstring cmd = GetCommandLineW();
+        // the new process's loader waits for this one to be gone (its files are still in use until then)
+        SetEnvironmentVariableW(L"DLT_WAIT_PID", std::to_wstring(GetCurrentProcessId()).c_str());
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::wstring dir = exe;
+        dir.resize(dir.find_last_of(L"\\/"));
+        const BOOL ok = CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi);
+        SetEnvironmentVariableW(L"DLT_WAIT_PID", nullptr);
+        if (!ok) return push_error(lua, ("could not start the game again (" + std::to_string(GetLastError()) + ")").c_str());
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        lua.set_bool(true);
+        return 1;
+    }
+
     void register_into(LuaMadeSimple::Lua* lua)
     {
         if (!lua) return;
+        lua->register_function("DLTH_Download", lua_download);
+        lua->register_function("DLTH_DownloadResult", lua_download_result);
+        lua->register_function("DLTH_Restart", lua_restart);
         lua->register_function("DLTH_SteamJoin", lua_steam_join);
         lua->register_function("DLTH_Fetch", lua_fetch);
         lua->register_function("DLTH_FetchResult", lua_fetch_result);
