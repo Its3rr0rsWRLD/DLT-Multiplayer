@@ -1507,6 +1507,20 @@ local function applyLook(p, look)
                 for _, c in ipairs({ src, pm }) do
                     if c and c:IsValid() then setSkm(c, asset); applyMats(c, f[3]) end
                 end
+                -- A new mesh on the animated body resets its animation: the stand-in froze in the T-pose (dealers
+                -- walking in T-posed on the joiner, user 2026-12-19 21:07). Start the walk again on the new mesh.
+                pcall(function()
+                    if p.abp then
+                        local abp = load(ANIM)
+                        if abp then src:SetAnimationMode(0, true); src:SetAnimInstanceClass(abp) end
+                        p.inst = nil -- (the tick picks up the new anim instance)
+                    else
+                        local bs = load(BLEND)
+                        src:SetAnimationMode(1, true)
+                        if bs then src:PlayAnimation(bs, true) end
+                        p.clip = nil -- (playClip starts its clip again)
+                    end
+                end)
                 n = n + 1
             else
                 pcall(function()

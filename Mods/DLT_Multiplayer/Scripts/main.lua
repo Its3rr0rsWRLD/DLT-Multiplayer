@@ -88,7 +88,7 @@ end
 -- modules switched off with DLT_Data/<name>_off.txt (sent in welcome; both sides must match)
 function MP.offModules()
     local list = {}
-    for _, n in ipairs({ "hostonly", "timesync", "stations", "extras", "extras_lite" }) do
+    for _, n in ipairs({ "hostonly", "autosync", "timesync", "stations", "extras", "extras_lite" }) do
         local f = n == "extras_lite" and "extras_lite.txt" or (n .. "_off.txt")
         if Core.readFile(Core.DATA .. f) then list[#list + 1] = n end
     end
@@ -2731,7 +2731,7 @@ if not S.enabled() then log("disabled in Mods menu") else
         log("panel failed to load: %s", tostring(Panel))
     end
     -- optional modules that plug in through MP.on / MP.send / MP.broadcast and the session callbacks
-    for _, name in ipairs({ "world", "stations", "timesync", "hostonly", "extras", "chat", "inventory", "backup", "devshots" }) do
+    for _, name in ipairs({ "world", "stations", "timesync", "hostonly", "autosync", "extras", "chat", "inventory", "backup", "devshots" }) do
         local ok, mod = pcall(require, name)
         if ok and type(mod) == "table" then
             MP.modules[#MP.modules + 1] = { name = name, mod = mod }

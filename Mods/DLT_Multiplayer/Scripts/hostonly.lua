@@ -431,11 +431,20 @@ local function undoHastePhone(gm)
     phoneSnap = readPhone(gm)
 end
 local listsChanged     -- defined in the lists section
+-- the joiner's own dealer events (undone at once there, see systemRan)
+local DEALER_FNS = { ["Dealer Finish Deal"] = true, ArrestDealer = true, DealerPickUpOrder = true, OnDealerPickupOrder = true,
+    SpawnDealerForPickup = true }
 local function systemRan(fn)
     count(fn)
     if listsChanged then listsChanged(fn) end
     if fn == "CreateHasteOrderRequest" and isHost() and HO.onHasteCreated then pcall(HO.onHasteCreated) end
     if MP and MP.role == "client" then
+        -- switched off at the source by autosync.lua (its code is a stub that returned at once; UE4SS still calls
+        -- this hook): it did nothing, so there is nothing to undo and no money of its to drop
+        if MP.autosync and MP.autosync.blocked and MP.autosync.blocked[fn] then
+            HO.stubbed = (HO.stubbed or 0) + 1
+            return
+        end
         if fn == "CreateHasteOrderRequest" and not (HO.hasteGuard and HO.hasteGuard()) then
             -- the joiner's own clock made a request: take back its phone effects (the host's requests are the real
             -- ones and arrive mirrored), then put the host's open request back into the haste app
@@ -452,6 +461,22 @@ local function systemRan(fn)
             end
         end
         if HO.undoJoinerTexts then pcall(HO.undoJoinerTexts, fn) end
+        -- The joiner's own dealer simulation (its copy of the dealers can't get the host's orders: arrays of structs
+        -- aren't grown from Lua) "arrested" dealers and paid out empty deals every 10-15 s: Ignacio showed arrested
+        -- for Owen and his phone said "Dealer Ignacio sent you: $0!" (2026-12-19 21:05). Undo it in the same frame:
+        -- the deal's phone pop-up / notification goes, and the host's dealer list is written back on the next tick
+        -- (it waited 1.5 s - long enough to see "arrested" and act on it).
+        if DEALER_FNS[fn] then
+            local gm = Core.gameManager()
+            if gm then
+                pcall(undoHastePhone, gm)
+                pcall(function()
+                    local b = gm.PhoneAppComponent_Bank
+                    if b and b:IsValid() and phoneSnap and not phoneSnap.bNotif then b["Notification?"] = false end
+                end)
+            end
+            if HO.reapplyListsSoon then HO.reapplyListsSoon() end
+        end
         if not MP.applying then decide(false, "host-only " .. fn) end
     end
 end
@@ -1031,6 +1056,8 @@ local function hostListsTick(force)
     hostLists.dirty = false
 end
 local function joinerApplyLists(why)
+    -- autosync.lua copies the whole GameManager (these lists included, orders and all) with the engine's own import
+    if MP.autosync and MP.autosync.on then return end
     local gm = Core.gameManager()
     local m = joinLists.msg
     if not (gm and m) then return end
@@ -1057,6 +1084,8 @@ local function onLists(from, m)
     L.recv = L.recv + 1
     joinLists.msg, joinLists.pending = m, true
 end
+-- joiner: write the host's lists back on the next tick (after its own dealer/bill events)
+HO.reapplyListsSoon = function() if joinLists.msg then joinLists.reapplyAt = now() end end
 local function joinerListsTick()
     if not isJoiner() or MP.loading then return end
     if joinLists.pending then joinLists.pending = false; joinerApplyLists("host update")
@@ -2790,6 +2819,8 @@ function HO.joinerTick(gm, trace)
     step("cooldown read")
     -- (DateTime math through KismetMathLibrary: the struct's Ticks field is not readable from this Lua state)
     local ok, err = pcall(function()
+        -- autosync.lua switched the cooldown check off at the source and copies the host's cooldown: nothing to push
+        if MP.autosync and MP.autosync.blocked and MP.autosync.blocked["CheckHasteOrderCooldown"] then return end
         local k = StaticFindObject("/Script/Engine.Default__KismetMathLibrary")
         local soon = k:Add_DateTimeTimespan(gm.TimeOfDay, k:MakeTimespan(0, 12, 0, 0, 0))
         if k:Less_DateTimeDateTime(gm.HasteOrderCooldown, soon) then

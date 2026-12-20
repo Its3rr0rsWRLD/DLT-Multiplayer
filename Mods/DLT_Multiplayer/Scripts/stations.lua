@@ -287,8 +287,28 @@ local PLOT_REFRESH = { "UpdatePlantSize", "SetIdleBasedOnGrowthState", "SetLeafM
 -- 10%" plants); that is undone here. Rule on every machine, every second for every pot (St.refreshPlants):
 --   mesh component scale 1, visible; the material size = the growth (1 when grown, nothing when empty).
 local plantFixLogged = 0
+-- The pot's "Pollen" particles: the blueprint turns them on when the plant is grown (stage 2) and only HarvestWeed turns
+-- them off. A harvest on the other machine left them on here over an empty pot (host's screen, 2026-12-19 21:14).
+local pollenLogged = 0
+local pollenSet = {}   -- [pot address] = what this rule last set (acts only on a change: never restarts the effect)
+local function pollenRule(a, g)
+    pcall(function()
+        local pc = a.Pollen
+        if not valid(pc) then return end
+        local want = g == 2
+        local key = a:GetAddress()
+        if pollenSet[key] == want then return end
+        pollenSet[key] = want
+        local on = pc:IsActive() == true
+        if on ~= want then
+            if want then pc:Activate(false) else pc:Deactivate() end
+            if pollenLogged < 20 then pollenLogged = pollenLogged + 1; log("plant rule: pollen %s (stage %s)", want and "on" or "off", tostring(g)) end
+        end
+    end)
+end
 local function plantRule(a, g, p)
     p = p or 0
+    pollenRule(a, g)
     if g ~= 1 and g ~= 2 then return false end
     local fixed = false
     pcall(function()
@@ -529,9 +549,66 @@ function St.scan()
     return out
 end
 
+-- AUTOMATIC FIELDS (2026-12-19, see autosync.lua): besides each kind's own read/apply (which also drives the
+-- visuals), every game (Blueprint) field of the station travels as the engine's own text (t.x, via DLTHelper's
+-- DLTH_Snapshot) and is written with the engine's own import before the kind's apply. No field can be forgotten
+-- (the pot's Strain, light/sprinkler, a rack's whole weeds array with each bud's drying time, a meth station's
+-- StationInfo...). Skipped: fields world.lua owns (placement), the local grow animation, pointers (C++ skips them).
+local GEN_SKIP = { SavedMeshMats = true, ObjectAdditionalExtent = true, DailyExpenses = true, StoredTransform = true,
+    TraceActorTags = true, ObjectGridSize = true, MovementGridDistance = true, VisualGrowth = true }
+local GREC, GSEP = "\30", "\31"
+local function genRead(actor)
+    if type(DLTH_Snapshot) ~= "function" then return nil end
+    local s
+    pcall(function() s = DLTH_Snapshot(actor:GetAddress(), "text") end)
+    if type(s) ~= "string" or s == "" then return nil end
+    local keep = {}
+    for rec in (s .. GREC):gmatch("(.-)" .. GREC) do
+        local name = rec:match("^(.-)" .. GSEP)
+        if name and not GEN_SKIP[name] and not name:find("^Timeline") and not name:find("__Direction_") and not name:find("_Alpha_") then
+            keep[#keep + 1] = rec
+        end
+    end
+    return table.concat(keep, GREC)
+end
+local genFails = {}
+local function genApply(actor, x)
+    if type(x) ~= "string" or x == "" or type(DLTH_ImportMany) ~= "function" then return end
+    local _, failed = DLTH_ImportMany(actor:GetAddress(), x)
+    if failed and failed ~= "" and not genFails[failed] then genFails[failed] = true; log("automatic fields refused: %s", failed) end
+end
+-- STATION CHECKER: the level's authority sends a fingerprint of every station's fields every 5 s ("st_h"); the
+-- others compare and log the exact station + field that differ ("OUT OF SYNC station <key>: <fields>"). Fields
+-- that count up on both machines between updates (growth, water, light, drying/cooking progress) are not compared
+-- as text; a rack's bud count is compared instead. A difference is logged only when it is seen twice in a row
+-- (an update can be on its way). Console: dlt_mp_st sync
+local CHECK_SKIP = { GrowthProgress = true, GrowthStep = true, WaterAmount = true, LightAmount = true, ProgressAmount = true,
+    UpkeepUsage = true, weeds = true, StationInfo = true }
+local function fieldHashes(actor)
+    local out = {}
+    if type(DLTH_Snapshot) ~= "function" then return out end
+    local s
+    pcall(function() s = DLTH_Snapshot(actor:GetAddress(), "hash") end)
+    if type(s) ~= "string" then return out end
+    for rec in (s .. GREC):gmatch("(.-)" .. GREC) do
+        local name, h = rec:match("^(.-)" .. GSEP .. "(.*)$")
+        if name and not GEN_SKIP[name] and not CHECK_SKIP[name] and not name:find("^Timeline") and not name:find("_Alpha_")
+            and not name:find("__Direction_") then out[name] = h end
+    end
+    return out
+end
+St.check = { sent = 0, compared = 0, diffs = {}, seen = {} }
+local function differs(kind, a, b)
+    if K[kind].differs(a, b) then return true end
+    return (a and a.x) ~= (b and b.x)
+end
+
 function St.read(actor, kind)
     local ok, t = pcall(K[kind].read, actor)
-    if ok then return t end
+    if ok then
+        if t then pcall(function() t.x = genRead(actor) end) end
+        return t
+    end
     log("read %s failed: %s", kind, tostring(t))
     return nil
 end
@@ -548,7 +625,10 @@ local function applyGuarded(fn)
 end
 St.applyGuarded = applyGuarded
 function St.apply(actor, kind, t)
-    local ok, err = applyGuarded(function() K[kind].apply(actor, t) end)
+    local ok, err = applyGuarded(function()
+        if t and t.x then genApply(actor, t.x) end -- every game field first, then the kind's own apply + visuals
+        K[kind].apply(actor, t)
+    end)
     if not ok then log("apply %s failed: %s", kind, tostring(err)) end
     return ok
 end
@@ -693,7 +773,7 @@ local function flush(full)
         if valid(e.actor) then
             local t = St.read(e.actor, e.kind)
             local last = sent[key]
-            if t and (full or not last or K[e.kind].differs(last.t, t) or now() - last.at > 15) then
+            if t and (full or not last or differs(e.kind, last.t, t) or now() - last.at > 15) then
                 u[key] = t; vv[key] = A.stamp(ekey(key)); count = count + 1
                 sent[key] = { t = t, at = now() }
                 if count >= BATCH then out() end
@@ -711,7 +791,7 @@ local function applyState(key, t)
     local e = find(key)
     if not (e and e.kind == t.k) then return end
     local cur = St.read(e.actor, e.kind)
-    if cur and K[e.kind].differs(cur, t) then
+    if cur and differs(e.kind, cur, t) then
         St.apply(e.actor, e.kind, t)
         stats.applied = stats.applied + 1
         tr("applied %s %s", e.kind, key)
@@ -737,6 +817,55 @@ local function onPull(from, m)
     local e = find(m.key)
     if e then publish(m.key, e, from) end
 end
+
+-- station checker (see CHECK_SKIP above): authority side
+local function budCount(e)
+    if e.kind ~= "rack" then return nil end
+    local t = St.read(e.actor, "rack")
+    return t and type(t.a) == "table" and #t.a or nil
+end
+local checkAt = 0
+local function sendChecks()
+    if now() - checkAt < 5 then return end
+    checkAt = now()
+    local lv = level()
+    if othersInLevel(lv) == 0 then return end
+    local h = {}
+    for key, e in pairs(reindex()) do
+        if valid(e.actor) then h[key] = { f = fieldHashes(e.actor), n = budCount(e) } end
+    end
+    St.check.sent = St.check.sent + 1
+    MP.toAll({ t = "st_h", lv = lv, h = h })
+end
+-- the other side: compare
+local function onChecks(from, m)
+    if m.lv ~= level() or St.isAuthority(m.lv) or type(m.h) ~= "table" then return end
+    local diffs = {}
+    for key, w in pairs(m.h) do
+        local e = find(key)
+        if not e then
+            diffs[key] = "missing here"
+        elseif not A.isPending(ekey(key)) then
+            local mine, bad = fieldHashes(e.actor), {}
+            for name, hv in pairs(w.f or {}) do if mine[name] ~= hv then bad[#bad + 1] = name end end
+            local n = budCount(e)
+            if w.n and n ~= w.n then bad[#bad + 1] = string.format("buds %s vs %s", tostring(n), tostring(w.n)) end
+            if #bad > 0 then table.sort(bad); diffs[key] = table.concat(bad, ", ") end
+        end
+    end
+    St.check.compared = St.check.compared + 1
+    local seen = {}
+    for key, d in pairs(diffs) do
+        seen[key] = d
+        if St.check.seen[key] == d and St.check.diffs[key] ~= d then
+            log("OUT OF SYNC station %s: %s", key, d)
+            St.check.diffs[key] = d
+        end
+    end
+    for key in pairs(St.check.diffs) do if not seen[key] then St.check.diffs[key] = nil end end
+    St.check.seen = seen
+end
+St.sendChecks, St.onChecks = sendChecks, onChecks
 
 ----------------------------------------------------------------- items a take gave me (for an exact rollback)
 -- UE4SS calls Lua hooks on Blueprint functions AFTER the function ran, so a take can't be stopped up front:
@@ -931,13 +1060,26 @@ local RULES = {
             return false, "plot changed"
         end,
         apply = function(actor, cur, a) local t = copy(a.st); t.p = cur.p; K.plot.apply(actor, t) end },
+    -- Count + slot sanity (user 2026-12-19 21:07: one hanging bud gave Owen 4 when clicked fast). A take names the
+    -- slot it took down; that exact slot must still hold a bud on the authority, and the rack must still have a bud
+    -- in its array. Before, any bud of the strain passed, so one visible bud could be taken again and again while
+    -- the array (the real contents) emptied behind other, still-visible buds.
     rack_take = { kind = "rack", take = true,
-        validate = function(cur, a) if findBud(cur, a) then return true end; return false, "Someone else took that bud" end,
+        validate = function(cur, a)
+            if #(cur.a or {}) == 0 then return false, "The rack is empty" end
+            if a.slot and cur.w and cur.w[a.slot] == false then return false, "Someone else took that bud" end
+            if findBud(cur, a) or (a.slot and cur.w and cur.w[a.slot]) then return true end
+            return false, "Someone else took that bud"
+        end,
         apply = function(actor, cur, a)
             local t = copy(cur)
-            table.remove(t.a, findBud(cur, a))
+            table.remove(t.a, findBud(cur, a) or #t.a)
             local slot = budSlot(cur, a)
             if slot then t.w[slot] = false end
+            -- the visible buds never outnumber the real ones
+            local shown = {}
+            for i, x in ipairs(t.w) do if x then shown[#shown + 1] = i end end
+            for k = #shown, #t.a + 1, -1 do t.w[shown[k]] = false end
             K.rack.apply(actor, t)
         end },
     rack_hang = { kind = "rack",
@@ -1039,7 +1181,11 @@ local function request(kind, key, name, args, token)
     A.run("st." .. name, args, function(ok, why)
         stats.answered = stats.answered + 1
         tr("answer %s #%d: %s %s", name, args.n, ok and "ok" or "DENIED", tostring(why or ""))
-        if not ok then tokens[args.n] = nil end
+        -- (a denied take's token stays 3 s more: an item the game hands out late is still found and removed)
+        if not ok then
+            local n = args.n
+            ExecuteWithDelay(3000, function() ExecuteInGameThread(function() tokens[n] = nil end) end)
+        end
     end)
 end
 
@@ -1282,6 +1428,7 @@ pcall(RegisterConsoleCommandGlobalHandler, "dlt_mp_dev_waterfx", function(_, p)
     return true
 end)
     MP.on("st_pull", onPull)
+    MP.on("st_h", onChecks)
     MP.stations = St
     if Core.readFile(Core.DATA .. "stations_off.txt") then log("disabled by DLT_Data/stations_off.txt"); return end
     local spawnHooked, lastGm = false, nil
@@ -1303,6 +1450,7 @@ end)
         if lv ~= lastLevel then reset(); lastLevel = lv; reindex(true) end
         if St.isAuthority(lv) then
             flush(false)
+            sendChecks()
         else
             -- racks: remember what hangs there (takes/hangs are counted against it)
             for key, e in pairs(reindex()) do
@@ -1320,7 +1468,8 @@ end)
                 pcall(function()
                     local a = e.actor
                     local g = math.tointeger(num(a.GrowthStage)) or 0
-                    if g == 1 or g == 2 then plantRule(a, g, tonumber(num(a.GrowthProgress)) or 0) end
+                    if g == 1 or g == 2 then plantRule(a, g, tonumber(num(a.GrowthProgress)) or 0)
+                    else pollenRule(a, g) end -- empty pot: no leftover particles
                 end)
             end
         end
@@ -1336,7 +1485,7 @@ end)
                 local last = sent[key]
                 if e and St.isAuthority(level()) then
                     local cur = St.read(e.actor, e.kind)
-                    if cur and (not last or K[e.kind].differs(last.t, cur)) then publish(key, e) end
+                    if cur and (not last or differs(e.kind, last.t, cur)) then publish(key, e) end
                 end
             end
         end
@@ -1357,6 +1506,11 @@ function St.registerCommands()
             log("stations: level=%s authority=%s owner=%s sent=%d applied=%d requests=%d answered=%d denied=%d revoked=%d skipped=%d merged=%d",
                 level(), tostring(St.isAuthority(level())), tostring(St.ownerOf(level())), stats.sent, stats.applied,
                 stats.requests, stats.answered, stats.denied, stats.revoked, stats.skipped, stats.merged)
+            if p[1] == "sync" then
+                local n = 0
+                for key, d in pairs(St.check.diffs) do n = n + 1; log("  out of sync %s: %s", key, d) end
+                log("station checker: sent=%d compared=%d out-of-sync stations=%d", St.check.sent, St.check.compared, n)
+            end
             if p[1] == "dump" then
                 local json = Core.json
                 for key, e in pairs(reindex(true)) do log("  %s %s %s", e.kind, key, json.encode(St.read(e.actor, e.kind) or {})) end

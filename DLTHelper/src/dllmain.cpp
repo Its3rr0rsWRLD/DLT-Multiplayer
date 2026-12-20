@@ -16,11 +16,13 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <array>
 #include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 #include "webhook.h"
 
 #include <Mod/CppUserModBase.hpp>
@@ -35,7 +37,8 @@ using namespace RC::Unreal;
 
 namespace
 {
-    constexpr int64_t DLTH_VERSION = 5; // 2: DLTH_KeyDown, 3: DLTH_Report, 4: DLTH_SteamJoin + DLTH_Fetch, 5: DLTH_Download + DLTH_Restart
+    constexpr int64_t DLTH_VERSION = 6; // 2: DLTH_KeyDown, 3: DLTH_Report, 4: DLTH_SteamJoin + DLTH_Fetch, 5: DLTH_Download + DLTH_Restart,
+                                        // 6: DLTH_Snapshot + DLTH_ImportMany + DLTH_Block + DLTH_UnblockAll
 
     std::wstring widen(std::string_view s)
     {
@@ -107,6 +110,188 @@ namespace
         const TCHAR* end = prop->ImportText_InContainer(text.c_str(), obj, obj, 0 /*PPF_None*/, nullptr);
         if (!end) return push_error(lua, "the game refused that text");
         lua.set_bool(true);
+        return 1;
+    }
+
+    // ---------------------------------------------------------------- automatic sync (v6)
+    // A property set travels as one string: records separated by \x1E, name and value by \x1F.
+    constexpr char REC = '\x1E', SEP = '\x1F';
+
+    // a property of a game (Blueprint, /Game/) class that can be compared and copied between two machines:
+    // no top-level object pointers (addresses differ per machine), no delegates, no ubergraph frame
+    // (the class owning it is checked by the callers: they only walk the object's /Game/ classes, see game_props)
+    bool syncable(FProperty* p)
+    {
+        if (!p) return false;
+        if (p->IsA<FObjectPropertyBase>() || p->IsA<FDelegateProperty>() || p->IsA<FMulticastDelegateProperty>()) return false;
+        const std::wstring name = p->GetName();
+        return name != L"UberGraphFrame";
+    }
+
+    // the syncable properties declared by the object's game (Blueprint, /Game/) classes, base class first
+    // own_only: just the object's own class (GameManager_C derives from the PLAYER character Blueprint: its parent's
+    // fields - hotbar, FOV, input - belong to each player and must never be copied)
+    std::vector<FProperty*> game_props(UObject* obj, bool own_only = false)
+    {
+        std::vector<UStruct*> chain;
+        for (UStruct* s = obj->GetClassPrivate(); s; s = s->GetSuperStruct())
+        {
+            const std::wstring path = s->GetPathName();
+            if (path.rfind(L"/Game/", 0) != 0) break; // native engine classes from here on
+            chain.push_back(s);
+            if (own_only) break;
+        }
+        std::vector<FProperty*> out;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+            for (FProperty* p : (*it)->ForEachProperty())
+                if (syncable(p)) out.push_back(p);
+        return out;
+    }
+    bool is_game_prop(UObject* obj, FProperty* p, bool own_only)
+    {
+        for (FProperty* q : game_props(obj, own_only)) if (q == p) return true;
+        return false;
+    }
+
+    uint64_t fnv(const std::wstring& s)
+    {
+        uint64_t h = 1469598103934665603ull;
+        for (wchar_t c : s) { h ^= static_cast<uint16_t>(c); h *= 1099511628211ull; }
+        return h;
+    }
+
+    std::string hex64(uint64_t v) { char b[17]; snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v)); return b; }
+
+    // Lua: DLTH_Snapshot(address, mode) -> string. mode "hash": name\x1Fhash per property, "text": name\x1Ftext,
+    // "names": name\x1Ftype. Only syncable() properties (see above), in declaration order.
+    int lua_snapshot(const LuaMadeSimple::Lua& lua)
+    {
+        if (lua.get_stack_size() < 1 || !lua.is_integer()) return push_error(lua, "usage: DLTH_Snapshot(address, mode)");
+        const int64_t address = lua.get_integer();
+        std::string mode = "hash";
+        if (lua.get_stack_size() >= 1 && lua.is_string()) mode = std::string(lua.get_string());
+        bool own_only = false;
+        if (mode.size() > 4 && mode.compare(mode.size() - 4, 4, ":own") == 0) { own_only = true; mode.resize(mode.size() - 4); }
+        UObject* obj = object_at(address);
+        if (!obj) return push_error(lua, "no live object at that address");
+        std::string out;
+        for (FProperty* p : game_props(obj, own_only))
+        {
+            if (!out.empty()) out += REC;
+            out += narrow(p->GetName().c_str());
+            out += SEP;
+            if (mode == "names") { out += narrow(p->GetClass().GetName().c_str()); continue; }
+            FString text;
+            p->ExportTextItem_InContainer(text, obj, nullptr, obj, 0 /*PPF_None*/, nullptr);
+            if (mode == "text") out += narrow(*text);
+            else out += hex64(fnv(*text));
+        }
+        lua.set_string(out);
+        return 1;
+    }
+
+    // Lua: DLTH_ImportMany(address, payload) -> written, failed ("name,name" of the refused ones)
+    int lua_import_many(const LuaMadeSimple::Lua& lua)
+    {
+        if (lua.get_stack_size() < 2 || !lua.is_integer()) return push_error(lua, "usage: DLTH_ImportMany(address, payload)");
+        const int64_t address = lua.get_integer();
+        if (!lua.is_string()) return push_error(lua, "payload must be a string");
+        const std::string payload(lua.get_string());
+        bool own_only = false;
+        if (lua.get_stack_size() >= 1 && lua.is_bool()) own_only = lua.get_bool();
+        UObject* obj = object_at(address);
+        if (!obj) return push_error(lua, "no live object at that address");
+        long long written = 0;
+        std::string failed;
+        size_t i = 0;
+        while (i < payload.size())
+        {
+            size_t end = payload.find(REC, i);
+            if (end == std::string::npos) end = payload.size();
+            const size_t sep = payload.find(SEP, i);
+            if (sep != std::string::npos && sep < end)
+            {
+                const std::wstring name = widen(std::string_view(payload).substr(i, sep - i));
+                const std::wstring text = widen(std::string_view(payload).substr(sep + 1, end - sep - 1));
+                FProperty* p = obj->GetPropertyByNameInChain(name.c_str());
+                bool ok = false;
+                if (p && is_game_prop(obj, p, own_only)) ok = p->ImportText_InContainer(text.c_str(), obj, obj, 0 /*PPF_None*/, nullptr) != nullptr;
+                if (ok) ++written;
+                else { if (!failed.empty()) failed += ','; failed += narrow(name.c_str()); }
+            }
+            i = end + 1;
+        }
+        lua.set_integer(written);
+        lua.set_string(failed);
+        return 2;
+    }
+
+    // ---------------------------------------------------------------- switching a game function off (v6)
+    // UE4SS Lua hooks run when a Blueprint function returns, so Lua can't stop one. Here the function's own compiled
+    // code is changed: its first bytes become "return nothing, end of script" (EX_Return 0x04, EX_Nothing 0x0B,
+    // EX_EndOfScript 0x53), so it does nothing however it is called (timer, event, another Blueprint). Only functions
+    // whose code already ENDS with exactly those bytes are touched (a void function; this also proves the opcode
+    // values for this engine build). Restoring puts the original first bytes back.
+    struct Patch { std::array<uint8_t, 3> orig; };
+    std::map<UFunction*, Patch> g_patches;
+    std::mutex g_patch_mx;
+    constexpr std::array<uint8_t, 3> STUB = { 0x04, 0x0B, 0x53 };
+
+    std::string block_fn(const std::wstring& path, bool on)
+    {
+        auto* fn = static_cast<UFunction*>(UObjectGlobals::StaticFindObject(nullptr, nullptr, path.c_str()));
+        if (!fn || !fn->IsA<UFunction>()) return "not found";
+        std::lock_guard<std::mutex> lk(g_patch_mx);
+        auto it = g_patches.find(fn);
+        auto& script = fn->GetScript();
+        const int n = script.Num();
+        uint8_t* code = script.GetData();
+        if (!on)
+        {
+            if (it == g_patches.end()) return "not blocked";
+            if (code && n >= 3) std::memcpy(code, it->second.orig.data(), 3);
+            g_patches.erase(it);
+            return "restored";
+        }
+        if (it != g_patches.end()) return "already blocked";
+        if (fn->HasAnyFunctionFlags(FUNC_Native)) return "native";
+        if (!code || n < 6) return "too short";
+        if (code[n - 3] != STUB[0] || code[n - 2] != STUB[1] || code[n - 1] != STUB[2])
+        {
+            char b[64]; snprintf(b, sizeof b, "unsafe ending %02X %02X %02X", code[n - 3], code[n - 2], code[n - 1]);
+            return b;
+        }
+        Patch p{};
+        std::memcpy(p.orig.data(), code, 3);
+        std::memcpy(code, STUB.data(), 3);
+        g_patches.emplace(fn, p);
+        return "blocked";
+    }
+
+    // Lua: DLTH_Block("/Game/...Class_C:Function", on) -> status string
+    int lua_block(const LuaMadeSimple::Lua& lua)
+    {
+        if (lua.get_stack_size() < 2 || !lua.is_string()) return push_error(lua, "usage: DLTH_Block(path, on)");
+        const std::wstring path = widen(lua.get_string());
+        if (!lua.is_bool()) return push_error(lua, "on must be true/false");
+        const bool on = lua.get_bool();
+        lua.set_string(block_fn(path, on));
+        return 1;
+    }
+
+    // Lua: DLTH_UnblockAll() -> count restored
+    int lua_unblock_all(const LuaMadeSimple::Lua& lua)
+    {
+        std::lock_guard<std::mutex> lk(g_patch_mx);
+        long long n = 0;
+        for (auto& [fn, p] : g_patches)
+        {
+            if (!UObject::IsReal(fn)) continue;
+            auto& script = fn->GetScript();
+            if (script.GetData() && script.Num() >= 3) { std::memcpy(script.GetData(), p.orig.data(), 3); ++n; }
+        }
+        g_patches.clear();
+        lua.set_integer(n);
         return 1;
     }
 
@@ -567,6 +752,10 @@ namespace
         lua->register_function("DLTH_Report", lua_report);
         lua->register_function("DLTH_ReportStatus", lua_report_status);
         lua->register_function("DLTH_Version", lua_version);
+        lua->register_function("DLTH_Snapshot", lua_snapshot);
+        lua->register_function("DLTH_ImportMany", lua_import_many);
+        lua->register_function("DLTH_Block", lua_block);
+        lua->register_function("DLTH_UnblockAll", lua_unblock_all);
         lua->register_function("DLTH_Export", lua_export);
         lua->register_function("DLTH_Import", lua_import);
         lua->register_function("DLTH_KeyDown", lua_keydown);
