@@ -696,6 +696,10 @@ function handlers.hello(from, m)
         send(from, { t = "deny", why = MP.versionText(MOD_VERSION, tostring(m.mod or "older")) })
         return
     end
+    if MP.kickedUntil and MP.kickedUntil[from] and now() < MP.kickedUntil[from] then
+        send(from, { t = "deny", why = "The host removed you from this session. Try again in a minute." })
+        return
+    end
     if m.pak and MP.build.pak ~= "?" and m.pak ~= "?" and m.pak ~= MP.build.pak then
         local hb, jb = MP.build.label or "a different build", m.label or "a different build"
         send(from, { t = "deny", why = string.format(
@@ -879,7 +883,18 @@ end
 -- host -> joiners: another player left or lost connection
 function handlers.left(from, m)
     if MP.role ~= "client" or from ~= MP.hostId or not m.id or m.id == MP.me then return end
-    if MP.peers[m.id] and MP.dropPeer then MP.dropPeer(m.id, m.why == "lost" and "lost" or "left") end
+    if MP.peers[m.id] and MP.dropPeer then
+        MP.dropPeer(m.id, (m.why == "lost" or m.why == "kicked") and m.why or "left")
+    end
+end
+
+-- host -> one joiner: the host removed you from the session (Multiplayer screen > Players > Kick)
+function handlers.kicked(from)
+    if MP.role ~= "client" or from ~= MP.hostId then return end
+    local h = MP.peers[MP.hostId]
+    local name = (h and h.name) or "The host"
+    log("kicked by the host")
+    MP.leave({ quiet = true, notice = { title = "Removed from the session", body = name .. " removed you from the session." } })
 end
 
 for k in pairs(handlers) do builtin[k] = true end
@@ -1017,13 +1032,26 @@ local function dropPeer(peer, why)
     MP.peers[peer] = nil
     pcall(Puppets.remove, peer)
     peerGone(peer)
-    local text = why == "lost" and (name .. " lost connection") or (name .. " left")
+    local text = why == "lost" and (name .. " lost connection") or why == "kicked" and (name .. " was removed from the session") or (name .. " left")
     event("%s", text)
     if MP.inWorld or MP.role == "host" then toast(text) end
     -- the host tells everyone else (joiners only see each other through it)
     if MP.role == "host" then broadcast({ t = "left", id = peer, name = name, why = why }) end
 end
 MP.dropPeer = dropPeer
+-- host: remove a player from the session. He gets a notice and is sent back to the main menu; his rejoins are
+-- refused for 60 s (so a kick sticks; after that he can join again with the code).
+MP.kickedUntil = {}
+function MP.kick(peer)
+    if MP.role ~= "host" or not MP.peers[peer] or peer == MP.me then return false end
+    local name = MP.peers[peer].name or tostring(peer)
+    log("kicking %s (%s)", name, tostring(peer))
+    send(peer, { t = "kicked" }, true)
+    if MP.net and MP.net.flush then pcall(MP.net.flush, MP.net) end
+    MP.kickedUntil[peer] = now() + 60
+    dropPeer(peer, "kicked")
+    return true
+end
 local function lostHost(why)
     local h = MP.peers[MP.hostId]
     local name = (h and h.name) or "the host"

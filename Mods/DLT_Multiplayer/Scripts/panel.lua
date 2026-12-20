@@ -375,7 +375,32 @@ local function build()
         prow(selfId, MP.myName .. " (you)", MP.role == "host" and "Host" or "")
         for peer, p in pairs(MP.peers) do
             local tag = peer == MP.hostId and "Host" or (p.ready and "In game" or "Joining...")
-            prow(tostring(peer):match("^%d+$") and peer or nil, p.name or peer, tag)
+            local right = tag
+            -- host: a Kick button per player. First click arms it ("Kick? Click again"), a second click within 4 s
+            -- kicks (no accidental kicks); the status shows in the button itself.
+            if MP.role == "host" and peer ~= MP.hostId and MP.kick then
+                win.kickArm = win.kickArm or {}
+                local armed = win.kickArm[peer] and os.time() - win.kickArm[peer] <= 4
+                local h = UI.new(UI.C.HBox, tree)
+                local st = UI.add(h, UI.text(tree, tag, 26, COL.dim))
+                pcall(function() st:SetVerticalAlignment(2) end)
+                local kb = UI.gameButton(tree, armed and "Click again to kick" or "Kick", armed and "primary" or "normal", 20, 14, 3)
+                local ks = UI.pad(UI.add(h, kb), 16, 0, 0, 0)
+                pcall(function() ks:SetVerticalAlignment(2) end)
+                win.poller:onClick(kb, function()
+                    if win.kickArm[peer] and os.time() - win.kickArm[peer] <= 4 then
+                        win.kickArm[peer] = nil
+                        MP.kick(peer)
+                    else
+                        win.kickArm[peer] = os.time()
+                        -- back to "Kick" if not confirmed
+                        ExecuteWithDelay(4100, function() ExecuteInGameThread(function() if Panel.rebuild then Panel.rebuild() end end) end)
+                    end
+                    if Panel.rebuild then Panel.rebuild() end
+                end)
+                right = h
+            end
+            prow(tostring(peer):match("^%d+$") and peer or nil, p.name or peer, right)
         end
     end
 

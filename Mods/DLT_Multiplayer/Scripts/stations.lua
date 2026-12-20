@@ -240,7 +240,8 @@ local function writeVis(a, vis)
                 if far(l.X, v[3], 0.5) or far(l.Y, v[4], 0.5) or far(l.Z, v[5], 0.5) then
                     c:K2_SetRelativeLocation({ X = v[3], Y = v[4], Z = v[5] }, false, {}, false)
                 end
-                if far(s.X, v[6], 0.01) or far(s.Y, v[7], 0.01) or far(s.Z, v[8], 0.01) then
+                -- (never the plant mesh's scale: it is always 1, its size is a material value - see plantRule)
+                if tag ~= "W" and (far(s.X, v[6], 0.01) or far(s.Y, v[7], 0.01) or far(s.Z, v[8], 0.01)) then
                     c:SetRelativeScale3D({ X = v[6], Y = v[7], Z = v[8] })
                 end
             end)
@@ -277,36 +278,42 @@ St.seedRule = seedRule
 -- before it reads (so a bad state is never sent) and on everyone after copying (so one never sticks): a pot past the
 -- seed stage, or fully grown, shows its plant mesh at the size its growth says.
 local PLOT_REFRESH = { "UpdatePlantSize", "SetIdleBasedOnGrowthState", "SetLeafMat", "UpdateDirtcolor", "updateCollisionSize" }
+-- HOW THE GAME SIZES A PLANT (from its blueprint bytecode, 2026-12-19): the plant mesh component ("Weed") always
+-- keeps scale 1 (the class default); the size is the material parameter "Scale", set by SetGrowthScale(x), which
+-- also stores x in VisualGrowth. UpdatePlantSize() = SetGrowthScale(GrowthProgress). The grow animation (FInterpTo
+-- VisualGrowth -> GrowthProgress, then SetGrowthScale) only runs on the machine that planted. So on everyone else the
+-- material stayed at its old size: writing VisualGrowth directly (as this file did) changes the number, not the
+-- picture. Earlier mod versions also squeezed the mesh component (1% at planting, then 15% - Brady's "stuck at
+-- 10%" plants); that is undone here. Rule on every machine, every second for every pot (St.refreshPlants):
+--   mesh component scale 1, visible; the material size = the growth (1 when grown, nothing when empty).
 local plantFixLogged = 0
 local function plantRule(a, g, p)
     p = p or 0
-    if not (g == 2 or (g == 1 and p >= SEED_GONE)) then return false end
+    if g ~= 1 and g ~= 2 then return false end
     local fixed = false
     pcall(function()
-        local want = (g == 2) and 0.999 or p
-        local vgNow = tonumber(num(a.VisualGrowth)) or 0
-        if vgNow < want - 0.15 then a.VisualGrowth = want; fixed = true end
+        local want = (g == 2) and 1.0 or math.max(0, math.min(1, p))
         local w = a.Weed
         if valid(w) then
-            if w.bVisible ~= true then w:SetVisibility(true, false); fixed = true end
-            if w.bHiddenInGame == true then w:SetHiddenInGame(false, false); fixed = true end
-            -- The real cause of the invisible plants (2026-12-19 18:53): a pot planted on another machine gets its
-            -- plant mesh shrunk to 1% here (no half-grown flash before the seed, see K.plot.apply). Only the
-            -- planter's own grow timeline scales it back up, so on everyone else - and through readVis, on the
-            -- owner too - the plant stayed 1% (visible, harvestable, but too small to see). Past the seed stage
-            -- the mesh is never left near zero: grown = full size, growing = its growth.
             local sc = w.RelativeScale3D
-            if sc and (tonumber(sc.X) or 1) < 0.05 then
-                local f = (g == 2) and 1.0 or math.max(0.15, math.min(1.0, p))
-                w:SetRelativeScale3D({ X = f, Y = f, Z = f })
-                fixed = true
+            if sc and math.abs((tonumber(sc.X) or 1) - 1) > 0.01 then
+                w:SetRelativeScale3D({ X = 1, Y = 1, Z = 1 }); fixed = true
+            end
+            if g == 2 or p >= SEED_GONE then
+                if w.bVisible ~= true then w:SetVisibility(true, false); fixed = true end
+                if w.bHiddenInGame == true then w:SetHiddenInGame(false, false); fixed = true end
             end
         end
-        if fixed then
-            for _, fn in ipairs(PLOT_REFRESH) do pcall(function() a[fn](a) end) end
-            if plantFixLogged < 20 then
-                plantFixLogged = plantFixLogged + 1
-                log("plant rule: showed a hidden/shrunk plant (stage %d, growth %.2f, visual was %.2f)", g, p, vgNow)
+        local vgNow = tonumber(num(a.VisualGrowth)) or 0
+        if math.abs(vgNow - want) > 0.01 or fixed then
+            a:SetGrowthScale(want) -- the material size (and VisualGrowth), like the planter's own animation
+            pcall(function() a:updateCollisionSize() end)
+            if math.abs(vgNow - want) > 0.1 or fixed then
+                fixed = true
+                if plantFixLogged < 20 then
+                    plantFixLogged = plantFixLogged + 1
+                    log("plant rule: plant size %.2f -> %.2f (stage %d)%s", vgNow, want, g, fixed and "" or "")
+                end
             end
         end
     end)
@@ -375,7 +382,8 @@ K.plot = {
         local vi = t.vi
         if t.g == 1 and (t.p or 0) < SEED_GONE and type(vi) == "table" then
             vi = { S = vi.S, SS = vi.SS }
-            pcall(function() local w = a.Weed; if valid(w) then w:SetRelativeScale3D({ X = 0.01, Y = 0.01, Z = 0.01 }) end end)
+            -- (the plant starts at its own tiny growth through the game's material size, not a squeezed mesh)
+            pcall(function() a:SetGrowthScale(t.p or 0) end)
         end
         writeVis(a, vi)
         seedRule(a, t.g, math.max(t.p or 0, t.vg or 0))
@@ -1305,6 +1313,17 @@ end)
         end
         local t = now()
         for addr, at in pairs(assigned) do if t - at > 30 then assigned[addr] = nil end end
+        -- growing plants keep growing on every screen (user 2026-12-19 19:43): the synced progress turned into
+        -- the plant's size once a second, on every machine (only the planter's game animates it by itself)
+        for _, e in pairs(reindex()) do
+            if e.kind == "plot" and valid(e.actor) then
+                pcall(function()
+                    local a = e.actor
+                    local g = math.tointeger(num(a.GrowthStage)) or 0
+                    if g == 1 or g == 2 then plantRule(a, g, tonumber(num(a.GrowthProgress)) or 0) end
+                end)
+            end
+        end
     end))
     LoopInGameThreadWithDelay(100, MP.guard("stations recheck", function()
         if not active() or lastGm == nil then return end
