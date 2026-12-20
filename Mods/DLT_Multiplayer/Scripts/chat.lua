@@ -105,19 +105,36 @@ local function openBox()
     local panel = UI.border(tree, { R = 0.006, G = 0.006, B = 0.007, A = 0.85 })
     pcall(function() panel:SetPadding({ Left = 8, Top = 6, Right = 8, Bottom = 6 }) end)
     local size = UI.new(UI.C.SizeBox, tree)
-    size:SetWidthOverride(520)
-    local edit = UI.gameTextBox(tree, "", "Say something... (Enter to send, Esc to cancel)")
+    size:SetWidthOverride(560)
+    -- font 18: with the game's large combo font the hint was cut off (user 2026-12-19)
+    local edit = UI.gameTextBox(tree, "", "Say something...  (Enter: send, Esc: cancel)", 18)
     size:SetContent(edit)
     panel:SetContent(size)
     UI.place(root.root, panel, 0, 1, 24, -40, nil, nil, 0, 1)
     root.widget:AddToViewport(261)
-    box = { root = root, edit = edit, gen = UI.gen, openedAt = now() }
-    pcall(function()
-        Core.wbl():SetInputMode_UIOnlyEx(pc, root.widget, 0, false)
-        pc.bShowMouseCursor = false
-        edit:SetKeyboardFocus()
-    end)
+    box = { root = root, edit = edit, gen = UI.gen, openedAt = now(), refocus = 0 }
+    -- Focus goes to the text box ITSELF (focusing the root widget left nothing focused: typing did nothing, user
+    -- 2026-12-19), each step on its own so one failing call can't skip the others. The loop re-focuses it if the
+    -- game takes the keyboard back while the box is open.
+    pcall(function() Core.wbl():SetInputMode_UIOnlyEx(pc, edit, 0, false) end)
+    pcall(function() pc.bShowMouseCursor = false end)
+    pcall(function() edit:SetKeyboardFocus() end)
+    pcall(function() edit:SetUserFocus(pc) end)
     pcall(drawFeed)
+end
+
+-- the box is open but doesn't have the keyboard (the game or a widget took it): give it back
+local function keepFocus()
+    if not box or now() - box.refocus < 0.25 then return end
+    local has = true
+    pcall(function() has = box.edit:HasKeyboardFocus() end)
+    if has then return end
+    box.refocus = now()
+    local pc = Core.playerController()
+    if not pc then return end
+    pcall(function() Core.wbl():SetInputMode_UIOnlyEx(pc, box.edit, 0, false) end)
+    pcall(function() box.edit:SetKeyboardFocus() end)
+    pcall(function() box.edit:SetUserFocus(pc) end)
 end
 
 ----------------------------------------------------------------- network
@@ -162,6 +179,7 @@ function Chat.init(mp)
             if e and not enterWas and now() - box.openedAt > 0.15 then pcall(closeBox, true)
             elseif x and not escWas then pcall(closeBox, false) end
             enterWas, escWas = e, x
+            pcall(keepFocus)
             return
         end
         if feedUI and #feed > 0 and now() - feed[#feed].at > FEED_SECONDS then pcall(drawFeed) end
@@ -170,7 +188,7 @@ function Chat.init(mp)
         if not pc then return end
         local ok, d = pcall(function() return pc:IsInputKeyDown(fEnter) end)
         d = ok and d == true
-        if d and not gameEnterWas then pcall(openBox); enterWas = true end
+        if d and not gameEnterWas and not MP.trailer then pcall(openBox); enterWas = true end
         gameEnterWas = d
     end)
     UI.onWorldChange(function() box = nil; feedUI = nil end)

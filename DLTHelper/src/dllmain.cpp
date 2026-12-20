@@ -14,6 +14,10 @@
 #include <Windows.h>
 #include <winhttp.h>
 #include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -31,7 +35,7 @@ using namespace RC::Unreal;
 
 namespace
 {
-    constexpr int64_t DLTH_VERSION = 3; // 2: DLTH_KeyDown, 3: DLTH_Report
+    constexpr int64_t DLTH_VERSION = 4; // 2: DLTH_KeyDown, 3: DLTH_Report, 4: DLTH_SteamJoin + DLTH_Fetch
 
     std::wstring widen(std::string_view s)
     {
@@ -218,9 +222,180 @@ namespace
         return 1;
     }
 
+    // ---------------------------------------------------------------- Steam "Join game" while the game runs
+    // SteamCore only exposes these as Blueprint delegates, which UE4SS Lua can't hook, so a friend's "Join game"
+    // did nothing unless the game was started by it (+connect_lobby). Register the two Steam callbacks ourselves
+    // through steam_api64.dll (already loaded by the game; its SteamAPI_RunCallbacks runs them).
+    // Layout and declaration order match Valve's CCallbackBase (steam_api_common.h).
+    class SteamCallbackBase
+    {
+      public:
+        virtual void Run(void* param) = 0;
+        virtual void Run(void* param, bool io_failure, uint64_t call) = 0;
+        virtual int GetCallbackSizeBytes() = 0;
+        uint8_t flags = 0;
+        int id = 0;
+    };
+
+    std::mutex g_join_mx;
+    std::string g_join_lobby; // pending lobby id (decimal), consumed by DLTH_SteamJoin
+
+    void set_join(uint64_t lobby)
+    {
+        if (!lobby) return;
+        std::lock_guard lk(g_join_mx);
+        g_join_lobby = std::to_string(lobby);
+    }
+
+#pragma pack(push, 8)
+    struct GameLobbyJoinRequested { uint64_t lobby; uint64_t friend_id; };          // k_iCallback 333
+    struct GameRichPresenceJoinRequested { uint64_t friend_id; char connect[256]; }; // k_iCallback 337
+#pragma pack(pop)
+
+    class LobbyJoinCb final : public SteamCallbackBase
+    {
+      public:
+        void Run(void* p) override { if (p) set_join(static_cast<GameLobbyJoinRequested*>(p)->lobby); }
+        void Run(void* p, bool, uint64_t) override { Run(p); }
+        int GetCallbackSizeBytes() override { return sizeof(GameLobbyJoinRequested); }
+    };
+    class RichJoinCb final : public SteamCallbackBase
+    {
+      public:
+        void Run(void* p) override
+        {
+            if (!p) return;
+            auto* d = static_cast<GameRichPresenceJoinRequested*>(p);
+            std::string c(d->connect, strnlen(d->connect, sizeof(d->connect)));
+            auto at = c.find("+connect_lobby");
+            if (at == std::string::npos) return;
+            set_join(_strtoui64(c.c_str() + at + 14, nullptr, 10));
+        }
+        void Run(void* p, bool, uint64_t) override { Run(p); }
+        int GetCallbackSizeBytes() override { return sizeof(GameRichPresenceJoinRequested); }
+    };
+    LobbyJoinCb g_lobby_cb;
+    RichJoinCb g_rich_cb;
+    std::atomic<int> g_steam_state{0}; // 0 not tried, 1 registered, -1 steam_api64.dll missing
+
+    void register_steam_callbacks()
+    {
+        if (g_steam_state != 0) return;
+        HMODULE steam = GetModuleHandleW(L"steam_api64.dll");
+        using RegisterFn = void(__cdecl*)(SteamCallbackBase*, int);
+        auto reg = steam ? reinterpret_cast<RegisterFn>(GetProcAddress(steam, "SteamAPI_RegisterCallback")) : nullptr;
+        if (!reg) { g_steam_state = -1; return; }
+        g_lobby_cb.id = 333;
+        g_rich_cb.id = 337;
+        reg(&g_lobby_cb, 333);
+        reg(&g_rich_cb, 337);
+        g_steam_state = 1;
+        Output::send<LogLevel::Verbose>(STR("[DLTHelper] Steam join callbacks registered\n"));
+    }
+
+    // Lua: DLTH_SteamJoin() -> lobbyId string | nil (each request is returned once)
+    //      DLTH_SteamJoin("state") -> "registered" | "no steam"
+    int lua_steam_join(const LuaMadeSimple::Lua& lua)
+    {
+        register_steam_callbacks();
+        if (lua.get_stack_size() >= 1 && lua.is_string())
+        {
+            (void)lua.get_string();
+            lua.set_string(g_steam_state == 1 ? "registered" : "no steam");
+            return 1;
+        }
+        std::string id;
+        {
+            std::lock_guard lk(g_join_mx);
+            id.swap(g_join_lobby);
+        }
+        if (id.empty()) lua.set_nil(); else lua.set_string(id);
+        return 1;
+    }
+
+    // ---------------------------------------------------------------- update check (GitHub releases)
+    // Only GET requests to api.github.com, so a script can't use the helper to reach anything else.
+    struct Fetch { int state = 1; int code = 0; std::string body; }; // state 1 pending, 2 done
+    std::mutex g_fetch_mx;
+    std::map<int, Fetch> g_fetches;
+    int g_fetch_next = 1;
+
+    void do_fetch(int slot, std::wstring path)
+    {
+        int code = 0;
+        std::string body;
+        HINTERNET s = WinHttpOpen(L"DLTHelper/4 (DLT mods update check)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET c = s ? WinHttpConnect(s, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+        HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+        if (r)
+        {
+            WinHttpSetTimeouts(r, 8000, 8000, 10000, 10000);
+            const wchar_t* hdr = L"Accept: application/vnd.github+json\r\n";
+            if (WinHttpSendRequest(r, hdr, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr))
+            {
+                DWORD status = 0, len = sizeof(status);
+                WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &len, WINHTTP_NO_HEADER_INDEX);
+                code = static_cast<int>(status);
+                DWORD avail = 0;
+                while (WinHttpQueryDataAvailable(r, &avail) && avail > 0 && body.size() < 262144)
+                {
+                    std::string chunk(avail, '\0');
+                    DWORD got = 0;
+                    if (!WinHttpReadData(r, chunk.data(), avail, &got) || got == 0) break;
+                    body.append(chunk.data(), got);
+                }
+            }
+            else code = -static_cast<int>(GetLastError());
+        }
+        if (r) WinHttpCloseHandle(r);
+        if (c) WinHttpCloseHandle(c);
+        if (s) WinHttpCloseHandle(s);
+        std::lock_guard lk(g_fetch_mx);
+        auto& f = g_fetches[slot];
+        f.state = 2;
+        f.code = code;
+        f.body = std::move(body);
+    }
+
+    // Lua: DLTH_Fetch("/repos/owner/repo/releases/latest") -> slot | nil, why
+    int lua_fetch(const LuaMadeSimple::Lua& lua)
+    {
+        if (lua.get_stack_size() < 1 || !lua.is_string()) return push_error(lua, "usage: DLTH_Fetch(apiPath)");
+        std::string path{lua.get_string()};
+        if (path.empty() || path[0] != '/' || path.size() > 200 || path.find_first_of(" \r\n\\") != std::string::npos) return push_error(lua, "bad path");
+        int slot;
+        {
+            std::lock_guard lk(g_fetch_mx);
+            if (g_fetches.size() >= 16) return push_error(lua, "too many requests");
+            slot = g_fetch_next++;
+            g_fetches[slot] = Fetch{};
+        }
+        std::thread(do_fetch, slot, widen(path)).detach();
+        lua.set_integer(slot);
+        return 1;
+    }
+
+    // Lua: DLTH_FetchResult(slot) -> nil while pending | statusCode, body (the slot is freed)
+    int lua_fetch_result(const LuaMadeSimple::Lua& lua)
+    {
+        if (!lua.is_integer()) { lua.set_nil(); return 1; }
+        const int slot = static_cast<int>(lua.get_integer());
+        std::lock_guard lk(g_fetch_mx);
+        auto it = g_fetches.find(slot);
+        if (it == g_fetches.end()) { lua.set_integer(-1); lua.set_string(""); return 2; }
+        if (it->second.state != 2) { lua.set_nil(); return 1; }
+        lua.set_integer(it->second.code);
+        lua.set_string(it->second.body);
+        g_fetches.erase(it);
+        return 2;
+    }
+
     void register_into(LuaMadeSimple::Lua* lua)
     {
         if (!lua) return;
+        lua->register_function("DLTH_SteamJoin", lua_steam_join);
+        lua->register_function("DLTH_Fetch", lua_fetch);
+        lua->register_function("DLTH_FetchResult", lua_fetch_result);
         lua->register_function("DLTH_Report", lua_report);
         lua->register_function("DLTH_ReportStatus", lua_report_status);
         lua->register_function("DLTH_Version", lua_version);

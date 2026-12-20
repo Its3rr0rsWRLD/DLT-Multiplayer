@@ -10,12 +10,13 @@ Needs the [DLT Mod Manager](https://github.com/Its3rr0rsWRLD/DLT-ModManager) (th
 - First load of each save offers a backup
 
 ## Install
-Install DLT Mod Loader first, then put `DLT-Multiplayer.dll` in `Drug Lord Tycoon\Mods`. See the release zips' READ ME.
+Install the DLT Mod Manager first, then put `DLT-Multiplayer.dltmod` in `Drug Lord Tycoon\Mods`. See the release zips' READ ME.
+Test builds (`1.1.0-test.N`) are published as GitHub pre-releases; they only play with the exact same build.
 
 ## Layout
 - `Mods/DLT_Multiplayer`: the multiplayer mod (Lua)
 - `DLTHelper`: small UE4SS C++ mod (property text export/import for item data, key input, bug reports)
-- `tools`: packaging (`pack-dltmod.py` turns a mod folder into a single mod DLL)
+- `tools`: packaging (`pack-dltmod.py` turns a mod folder into a single `.dltmod` file; `build-release.ps1 -Version`)
 
 ## Building DLTHelper
 Put `DLTHelper` in `RE-UE4SS/cppmods`, add `add_subdirectory("DLTHelper")` to `cppmods/CMakeLists.txt`, copy

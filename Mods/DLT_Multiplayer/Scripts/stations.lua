@@ -270,7 +270,39 @@ local function seedRule(a, g, p)
 end
 St.seedRule = seedRule
 
+-- The plant itself (user test 2026-12-19 17:47): after a harvest the game hides the plant mesh ("Weed"), and only
+-- the planter's own grow timeline shows it again. Copied visibility (writeVis) carried that "hidden" state between
+-- players, and after a level reload the owner's freshly loaded pots read as hidden / zero-size too, so both screens
+-- kept invisible (but still harvestable) plants, also after replanting. Rule on every machine, applied on the owner
+-- before it reads (so a bad state is never sent) and on everyone after copying (so one never sticks): a pot past the
+-- seed stage, or fully grown, shows its plant mesh at the size its growth says.
 local PLOT_REFRESH = { "UpdatePlantSize", "SetIdleBasedOnGrowthState", "SetLeafMat", "UpdateDirtcolor", "updateCollisionSize" }
+local plantFixLogged = 0
+local function plantRule(a, g, p)
+    p = p or 0
+    if not (g == 2 or (g == 1 and p >= SEED_GONE)) then return false end
+    local fixed = false
+    pcall(function()
+        local want = (g == 2) and 0.999 or p
+        local vgNow = tonumber(num(a.VisualGrowth)) or 0
+        if vgNow < want - 0.15 then a.VisualGrowth = want; fixed = true end
+        local w = a.Weed
+        if valid(w) then
+            if w.bVisible ~= true then w:SetVisibility(true, false); fixed = true end
+            if w.bHiddenInGame == true then w:SetHiddenInGame(false, false); fixed = true end
+        end
+        if fixed then
+            for _, fn in ipairs(PLOT_REFRESH) do pcall(function() a[fn](a) end) end
+            if plantFixLogged < 20 then
+                plantFixLogged = plantFixLogged + 1
+                log("plant rule: showed a hidden/shrunk plant (stage %d, growth %.2f, visual was %.2f)", g, p, vgNow)
+            end
+        end
+    end)
+    return fixed
+end
+St.plantRule = plantRule
+
 local function plotLoad(a, g, p, w, s)
     a:OnLoadPlot({ [WG.stage] = g, [WG.prog] = p, [WG.water] = w, [WG.strain] = makeStrain(s) })
 end
@@ -287,6 +319,7 @@ K.plot = {
         t.s = readStrain(a.Strain)
         t.vg = r4(a.VisualGrowth)
         seedRule(a, t.g, math.max(t.p or 0, t.vg or 0)) -- (the owner's own copy too, before its parts are read)
+        if plantRule(a, t.g, t.p) then t.vg = r4(a.VisualGrowth) end -- never send a hidden / shrunk grown plant
         t.vi = readVis(a)
         return t
     end,
@@ -335,6 +368,7 @@ K.plot = {
         end
         writeVis(a, vi)
         seedRule(a, t.g, math.max(t.p or 0, t.vg or 0))
+        plantRule(a, t.g, t.p)
     end,
 }
 

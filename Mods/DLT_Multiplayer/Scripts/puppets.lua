@@ -294,6 +294,7 @@ local function palmPoint(pm, side)
     return vadd(vadd(vmul(H, 0.4), vmul(M, 0.6)), vmul(n, P.PALM_SURFACE))
 end
 P.PALM_SURFACE = 1.8
+P.THIGH_R, P.TORSO_W, P.TORSO_D = 10, 17, 14
 -- Moves the held item so its contact points sit on the palms (closed loop: measured after the IK,
 -- so wrist clamps and arm reach limits can't leave the item floating above the hand).
 local function fitContact(p, pm)
@@ -308,6 +309,7 @@ local function fitContact(p, pm)
     if n == 0 then return end
     local d = vmul(sum, 1 / n)
     if ct.mode == "under" then d = { X = 0, Y = 0, Z = d.Z } end -- two hands: only the height
+    if ct.mode == "sides" then d = { X = 0, Y = 0, Z = d.Z } end   -- squeezed between the palms: only the height
     local m = vlen(d)
     if not p.contactLogged and m < 0.3 then
         p.contactLogged = true
@@ -339,7 +341,7 @@ P.FINGERS = {
     grip  = { Index = { 60, 70, 45 }, Middle = { 65, 75, 45 }, Thumb = { 20, 30, 25 } },
     pinch = { Index = { 40, 45, 30 }, Middle = { 50, 55, 35 }, Thumb = { 30, 35, 25 } },
 }
-P.FINGER_MODE = { handle = "grip", pinch_top = "pinch", palm = "flat", under = "flat", sides = "flat" }
+P.FINGER_MODE = { handle = "grip", pinch_top = "pinch", palm = "flat", under = "flat", sides = "flat", side = "grip" }
 local function palmFrame(pm, side)
     local b = P.ARMS[side]
     local H, M, I = boneLoc(pm, b[3]), boneLoc(pm, b[4]), boneLoc(pm, b[5])
@@ -349,30 +351,138 @@ local function palmFrame(pm, side)
     if not n then return nil end
     return f, vmul(n, P.PALM_SIGN[side])
 end
+-- ---------------------------------------------------------------------------------------------
+-- Finger contact: for grips that touch a face of the item (side, sides, under, palm) each finger is
+-- curled joint by joint until its next segment would enter the item's box (inflated by the glove's
+-- finger radius), the way VR grab systems conform fingers to a collider (per-joint overlap tests).
+-- Solved once per held item (cached angles, re-solved after the item settles or the hand moves),
+-- then applied every frame on top of the straightened fingers.
+P.FINGER_R, P.CURL_STEP = 1.3, 5
+P.CURL_MAX = { Index = { 95, 100, 80 }, Middle = { 95, 100, 80 }, Thumb = { 55, 60, 50 } }
+P.CONTACT_MODES = { side = true, sides = true, under = true, palm = true }
+local function qrotL(q, v)
+    local tx = 2 * (q.Y * v.Z - q.Z * v.Y)
+    local ty = 2 * (q.Z * v.X - q.X * v.Z)
+    local tz = 2 * (q.X * v.Y - q.Y * v.X)
+    return { X = v.X + q.W * tx + (q.Y * tz - q.Z * ty), Y = v.Y + q.W * ty + (q.Z * tx - q.X * tz),
+             Z = v.Z + q.W * tz + (q.X * ty - q.Y * tx) }
+end
+local function rotAbout(pt, J, ax, ang) return vadd(J, qrotL(axisAngle(ax, ang), vsub(pt, J))) end
+-- how far a component-space point (sphere of radius r) is inside the held item's box; <= 0 = outside
+function P.itemDepth(p, pt, r)
+    local b = p.itemBox
+    if not b then return -1 end
+    local off = (p.contact and p.contact.off) or p.itemOff or { X = 0, Y = 0, Z = 0 }
+    local v = vsub(pt, vadd(off, p.chestD or { X = 0, Y = 0, Z = 0 }))
+    v = qrotL({ X = -b.hq.X, Y = -b.hq.Y, Z = -b.hq.Z, W = b.hq.W }, v)
+    local d = math.huge
+    for _, k in ipairs({ "X", "Y", "Z" }) do
+        local inK = math.min(v[k] / b.s - b.mn[k], b.mx[k] - v[k] / b.s) * b.s + (r or 0)
+        if inK < d then d = inK end
+    end
+    return d
+end
+local function fingerBones(pre, finger) local t = {}; for j = 1, 4 do t[j] = pre .. "Hand" .. finger .. j end; return t end
+-- curl angles (deg) for one straightened finger: largest per-joint curl that keeps the segments outside the item
+local function solveFinger(pm, p, bones, n, maxA, maxBack)
+    local J = {}
+    for j = 1, 4 do J[j] = boneLoc(pm, bones[j]) end
+    local fd = norm(vsub(J[2], J[1]))
+    local ax = fd and norm(vcross(fd, n))
+    if not ax then return nil end
+    local function hits(pts, from)
+        for k = from, 4 do
+            if P.itemDepth(p, pts[k], P.FINGER_R) > 0 then return true end
+            if k > from and P.itemDepth(p, vmul(vadd(pts[k], pts[k - 1]), 0.5), P.FINGER_R) > 0 then return true end
+        end
+        return false
+    end
+    local out, pts = {}, { J[1], J[2], J[3], J[4] }
+    for j = 1, 3 do
+        local best, a = 0, 0
+        local trial
+        -- already through the item straight? open the joint backwards first (30 deg, the thumb 85)
+        if hits(pts, j + 1) then
+            for back = -P.CURL_STEP, -(maxBack or 30), -P.CURL_STEP do
+                trial = {}
+                for k = 1, 4 do trial[k] = k > j and rotAbout(pts[k], pts[j], ax, math.rad(back)) or pts[k] end
+                if not hits(trial, j + 1) then best = back; break end
+            end
+        else
+            while a + P.CURL_STEP <= maxA[j] do
+                a = a + P.CURL_STEP
+                trial = {}
+                for k = 1, 4 do trial[k] = k > j and rotAbout(pts[k], pts[j], ax, math.rad(a)) or pts[k] end
+                if hits(trial, j + 1) then break end
+                best = a
+            end
+        end
+        for k = j + 1, 4 do pts[k] = rotAbout(pts[k], pts[j], ax, math.rad(best)) end
+        out[j] = best
+    end
+    return out
+end
 function P.fingers(pm, p, ik)
     if not ik then return end
     local fmode = P.FINGER_MODE[p.ikMode or ""]
     if not fmode then return end
+    local contact = P.CONTACT_MODES[p.ikMode or ""] and p.itemBox ~= nil
+    -- (re)solve once the item has settled on the palms (fitContact moves it for a few frames)
+    p.fingerTicks = (p.fingerTicks or 0) + 1
+    if contact and (p.fingerTicks == 3 or p.fingerTicks == 10) then p.curl = {} end
     for side in pairs(ik) do
         local pre = side == "R" and "Right" or "Left"
         local f, n = palmFrame(pm, side)
         if f and n then
             for _, finger in ipairs({ "Index", "Middle", "Thumb" }) do
-                local ang = fmode ~= "flat" and P.FINGERS[fmode][finger] or nil
-                for j = 1, 3 do
-                    local bone, child = pre .. "Hand" .. finger .. j, pre .. "Hand" .. finger .. (j + 1)
-                    if fmode == "flat" then
-                        -- straighten along the hand (the thumb keeps its own angle)
-                        if finger ~= "Thumb" then aimBone(pm, bone, child, f) end
-                    else
-                        local A, B = boneLoc(pm, bone), boneLoc(pm, child)
-                        local fd = norm(vsub(B, A))
-                        local ax = fd and norm(vcross(fd, n))
-                        if ax then turnBone(pm, bone, axisAngle(ax, math.rad(ang[j]))) end
+                local bones = fingerBones(pre, finger)
+                if contact or fmode == "flat" then
+                    -- straighten along the hand first (the thumb keeps its own spread)
+                    if finger ~= "Thumb" then for j = 1, 3 do aimBone(pm, bones[j], bones[j + 1], f) end end
+                end
+                local ang
+                if contact and p.curl then
+                    p.curl[side] = p.curl[side] or {}
+                    if p.curl[side][finger] == nil then
+                        p.curl[side][finger] = solveFinger(pm, p, bones, n, P.CURL_MAX[finger], finger == "Thumb" and 85 or 30) or false
+                    end
+                    ang = p.curl[side][finger] or nil
+                elseif not contact and fmode ~= "flat" then
+                    ang = P.FINGERS[fmode][finger]
+                end
+                if ang then
+                    for j = 1, 3 do
+                        if ang[j] ~= 0 then
+                            local A, B = boneLoc(pm, bones[j]), boneLoc(pm, bones[j + 1])
+                            local fd = norm(vsub(B, A))
+                            local ax = fd and norm(vcross(fd, n))
+                            if ax then turnBone(pm, bones[j], axisAngle(ax, math.rad(ang[j]))) end
+                        end
                     end
                 end
             end
         end
+    end
+    -- review metric (dev): deepest finger joint inside the item, logged once per held item
+    if contact and p.curl and not p.depthLogged and p.fingerTicks >= 12 then
+        p.depthLogged = true
+        local worst, at = -99, ""
+        for side in pairs(ik) do
+            local pre = side == "R" and "Right" or "Left"
+            for _, finger in ipairs({ "Index", "Middle", "Thumb" }) do
+                for j = 2, 4 do
+                    local nm = pre .. "Hand" .. finger .. j
+                    local d = P.itemDepth(p, boneLoc(pm, nm), P.FINGER_R)
+                    if d > worst then worst, at = d, nm end
+                end
+            end
+            local pp = palmPoint(pm, side)
+            if pp then
+                local d = P.itemDepth(p, pp, 0)
+                if d > worst then worst, at = d, pre .. "Palm" end
+            end
+        end
+        log("GRIPCHECK %s depth %.1f cm at %s", tostring(P.curMode), worst, at)
     end
 end
 
@@ -843,10 +953,10 @@ P.HANDS_BY_CAT = { baggie = "pinch_top", watering_can = "handle", propane = "han
                    big_box = "under", meth_tray = "under" }
 -- where the item's anchor goes, component space (mesh faces +Y, right is -X, feet at Z 0)
 -- under: bottom face at waist / lower chest; handle and pinch_top: hand hanging at the right side
-P.HOLDPT = { under = { 0, 34, 93 }, sides = { 0, 36, 105 }, handle = { -25, 8, 80 },
+P.HOLDPT = { under = { 0, 34, 93 }, sides = { 0, 36, 105 }, handle = { -25, 8, 80 }, side = { -15, 30, 92 },
              pinch_top = { -26, 8, 82 }, palm = { -14, 30, 98 } }
 P.PALM_LEN, P.PALM_THICK, P.ITEM_YAW, P.CHEST_Y = 7, 2.5, 0, 17
-P.PINCH_IN, P.PINCH_UP = 5, 0 -- pinch 5 cm in from the inner top corner; hand bone height above the seam
+P.PINCH_IN, P.PINCH_UP = 5, 10 -- pinch 5 cm in from the inner top corner; hand bone height above the seam (10: only the finger ends hold the top; 0 put the whole hand over the bag's top third, 2026-12-19)
 local function handsMode(cls, hand, size)
     local h = P.devHands or hand.hands
     if type(h) == "string" then return h, {} end
@@ -896,6 +1006,7 @@ local function placeWithHands(p, root, cls, hand, mn, mx, s)
     if mode == "palm" then anchor = low
     elseif mode == "under" then anchor = { X = c.X, Y = c.Y, Z = cmn.Z }
     elseif mode == "sides" then anchor = c
+    elseif mode == "side" then anchor = { X = cmn.X, Y = c.Y, Z = c.Z + (tonumber(opts.hz) or 0) } -- its right face, palm on it
     elseif mode == "handle" and type(opts.at) == "table" then
         anchor = qrot(hq, { X = (opts.at.x or opts.at[1] or 0) * s, Y = (opts.at.y or opts.at[2] or 0) * s, Z = (opts.at.z or opts.at[3] or 0) * s })
     elseif mode == "pinch_top" then anchor = { X = cmx.X - P.PINCH_IN, Y = c.Y, Z = cmx.Z }
@@ -905,6 +1016,33 @@ local function placeWithHands(p, root, cls, hand, mn, mx, s)
                   Z = hp[3] + (hoff[3] or 0) - anchor.Z }
     -- two-hand items: the near face sits just in front of the chest, not at a fixed distance
     if mode == "under" or mode == "sides" then off.Y = P.CHEST_Y + (hoff[2] or 0) - cmn.Y end
+    -- body avoidance: an item carried at the side stays outside the right thigh, one in front stays in front of the torso
+    pcall(function()
+        local pm0 = p.pose
+        local hip, knee = P.boneLoc(pm0, "RightUpLeg"), P.boneLoc(pm0, "RightLeg")
+        local R = P.THIGH_R
+        local x0, x1, y0, y1, z0, z1 = cmn.X + off.X, cmx.X + off.X, cmn.Y + off.Y, cmx.Y + off.Y, cmn.Z + off.Z, cmx.Z + off.Z
+        local lz0, lz1 = math.min(hip.Z, knee.Z) - 8, math.max(hip.Z, knee.Z) + 6
+        local ly0, ly1 = math.min(hip.Y, knee.Y) - R, math.max(hip.Y, knee.Y) + R
+        local lx0, lx1 = math.min(hip.X, knee.X) - R, math.max(hip.X, knee.X) + R
+        if z0 < lz1 and z1 > lz0 and y0 < ly1 and y1 > ly0 and x0 < lx1 and x1 > lx0 and mode == "pinch_top" then
+            -- a bag hanging from the fingers clears the thigh by hanging just in front of it: pushed out sideways it
+            -- ended up a hand's width outside the fingers (2026-12-19 review), the hand can't follow that far
+            local push = ly1 - y0 + 1
+            off.Y = off.Y + push
+            log("hands %s: %.1f cm forward of the thigh", P.curMode, push)
+        elseif z0 < lz1 and z1 > lz0 and y0 < ly1 and y1 > ly0 and x0 < lx1 and x1 > lx0 and mode ~= "under" and mode ~= "sides" then
+            local push = x1 - lx0 + 1.5 -- right is -X: move the whole item out past the thigh
+            off.X = off.X - push
+            log("hands %s: %.1f cm out from the thigh", P.curMode, push)
+        end
+        local sp = P.boneLoc(pm0, "Spine1")
+        if (mode == "palm" or mode == "side") and x1 > sp.X - P.TORSO_W and x0 < sp.X + P.TORSO_W and z0 < sp.Z + 40 and y0 < sp.Y + P.TORSO_D then
+            local push = sp.Y + P.TORSO_D - y0 + 1
+            off.Y = off.Y + push
+            log("hands %s: %.1f cm forward off the torso", P.curMode, push)
+        end
+    end)
     local function target(surface, fd, nd)
         local f, n = V.norm(fd), V.norm(nd)
         return { T = V.sub(V.sub(surface, V.mul(f, P.PALM_LEN)), V.mul(n, P.PALM_THICK)), fd = f, nd = n }
@@ -918,9 +1056,12 @@ local function placeWithHands(p, root, cls, hand, mn, mx, s)
             t.R = target({ X = c.X + off.X - hw, Y = y, Z = z }, { X = 0, Y = 1, Z = 0 }, { X = 0, Y = 0, Z = 1 })
             t.L = target({ X = c.X + off.X + hw, Y = y, Z = z }, { X = 0, Y = 1, Z = 0 }, { X = 0, Y = 0, Z = 1 })
         elseif mode == "sides" then
-            local y, z = c.Y + off.Y, c.Z + off.Z
+            local y, z = c.Y + off.Y + (tonumber(opts.hy) or 0), c.Z + off.Z + (tonumber(opts.hz) or 0) -- hy/hz: hands back/forward, lower/higher than the centre
             t.R = target({ X = cmn.X + off.X, Y = y, Z = z }, { X = 0, Y = 1, Z = 0 }, { X = 1, Y = 0, Z = 0 })
             t.L = target({ X = cmx.X + off.X, Y = y, Z = z }, { X = 0, Y = 1, Z = 0 }, { X = -1, Y = 0, Z = 0 })
+        elseif mode == "side" then
+            -- one hand on the item's right face, fingers wrapping it front to back (palm toward the item)
+            t.R = target(A, { X = 0, Y = 1, Z = 0 }, { X = 1, Y = 0, Z = 0 })
         elseif mode == "handle" then
             -- forearm hanging, wrist straight: fingers down along the arm, palm toward the thigh
             t.R = target(A, { X = 0, Y = 0.15, Z = -1 }, { X = 1, Y = 0, Z = 0 })
@@ -958,8 +1099,14 @@ local function placeWithHands(p, root, cls, hand, mn, mx, s)
     p.itemOff, p.shiftKey = off, nil -- crouching shifts the item from here (shiftHeld)
     -- contact: the points on the item the palms must touch (component space); updatePose moves the
     -- item so they sit exactly on the real palm surfaces after the IK and wrist limits
+    p.itemBox = { hq = hq, s = s, mn = mn, mx = mx }
+    p.curl, p.fingerTicks, p.depthLogged = nil, 0, false
     p.contact = nil
-    if mode == "palm" then
+    if mode == "side" then
+        p.contact = { mode = mode, off = off, pts = { R = V.add(anchor, off) } }
+    elseif mode == "sides" then
+        p.contact = { mode = mode, off = off, pts = { R = { X = cmn.X + off.X, Y = t.R.T.Y, Z = t.R.T.Z }, L = { X = cmx.X + off.X, Y = t.L.T.Y, Z = t.L.T.Z } } }
+    elseif mode == "palm" then
         p.contact = { mode = mode, off = off, pts = { R = V.add(low, off) } }
     elseif mode == "under" then
         p.contact = { mode = mode, off = off, pts = {
@@ -1327,6 +1474,16 @@ local function setSkm(c, skm)
     if not pcall(function() c:SetSkinnedAssetAndUpdate(skm, true) end) then pcall(function() c:SetSkeletalMeshAsset(skm) end) end
 end
 
+-- true only for a valid SkeletalMeshComponent (exact class or a subclass), never a PoseableMeshComponent
+local skmClass
+function P.poseLeaderOk(c)
+    if not (c and Core.valid(c)) then return false end
+    skmClass = skmClass or StaticFindObject("/Script/Engine.SkeletalMeshComponent")
+    if not skmClass then return false end
+    local ok, is = pcall(function() return c:IsA(skmClass) end)
+    return ok and is == true
+end
+
 local function applyLook(p, look)
     p.look = look
     for _, c in ipairs(p.lookParts or {}) do if Core.valid(c) then pcall(function() c:K2_DestroyComponent(c) end) end end
@@ -1357,7 +1514,16 @@ local function applyLook(p, look)
                     if not c then return end
                     setSkm(c, asset)
                     c:K2_AttachToComponent(leader, FName("None"), 2, 2, 2, false)
-                    pcall(function() c:SetLeaderPoseComponent(leader, true, false) end)
+                    -- The pose leader MUST be a SkeletalMeshComponent: with the PoseableMeshComponent (pm) as leader the
+                    -- engine casts it to SkeletalMeshComponent without a null check and crashes (friend's crash
+                    -- 2026-12-19 18:01: SetLeaderPoseComponent -> read 0x8d0, ~20 min in when a host NPC stand-in with a
+                    -- multi-part look came near). The hidden source mesh animates the same pose; the part stays attached
+                    -- to pm so it moves and shows with the body (it just doesn't get pm's look-pitch bend).
+                    if P.poseLeaderOk(src) then
+                        pcall(function() c:SetLeaderPoseComponent(src, true, false) end)
+                    else
+                        log("npc look: no skeletal pose leader for %s; part left unposed", tostring(f[2]))
+                    end
                     applyMats(c, f[3])
                     n = n + 1
                 end)
@@ -1943,9 +2109,12 @@ RegisterConsoleCommandGlobalHandler("dlt_mp_dev_hands", function(_, a)
     P.devHands = a[1] ~= "auto" and a[1] or nil
     if P.devHands and a[2] then
         P.devHands = { mode = a[1], rot = { tonumber(a[2]) or 0, tonumber(a[3]) or 0, tonumber(a[4]) or 0 } }
+        if a[5] then P.devHands.at = { tonumber(a[5]) or 0, tonumber(a[6]) or 0, tonumber(a[7]) or 0 } end
+        if a[8] then P.devHands.off = { tonumber(a[8]) or 0, tonumber(a[9]) or 0, tonumber(a[10]) or 0 } end
     end
     log("hands override %s %s", type(P.devHands) == "table" and P.devHands.mode or tostring(P.devHands),
         type(P.devHands) == "table" and table.concat(P.devHands.rot, ",") or "")
+    for _, p in pairs(P.list) do local d = p.held; p.held = nil; ExecuteInGameThread(function() pcall(setHeld, p, d) end) end
     return true
 end)
 RegisterConsoleCommandGlobalHandler("dlt_mp_dev_armpose", function(_, a)

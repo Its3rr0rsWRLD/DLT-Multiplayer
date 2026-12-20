@@ -17,7 +17,7 @@ local log = Core.logger("DLT_MP")
 local PROTO = 3              -- wire protocol; host and joiners must match (3: reliable ordered channel + actions)
 -- dev builds (a test pair: DLT_Data/netdir.txt present) may fake their version with DLT_Data/fakever.txt
 local DEV = Core.readFile(Core.DATA .. "netdir.txt") ~= nil
-local MOD_VERSION = (DEV and (Core.readFile(Core.DATA .. "fakever.txt") or ""):match("^%s*(%d+%.%d+%.%d+)")) or "1.0.0"
+local MOD_VERSION = (DEV and (Core.readFile(Core.DATA .. "fakever.txt") or ""):match("^%s*(%d+%.%d+%.%d+%S*)")) or "1.1.0-test.2" -- VERSION (build-release.ps1 stamps it)
 pcall(function() require("DLT.report").setVersion("Multiplayer", MOD_VERSION) end)
 local MAIN_MENU_MAP = "/Game/Maps/MainMenu/Level_MainMenu"
 local HOST_TIMEOUT = 20      -- seconds without any message from the host before a joiner gives up
@@ -73,6 +73,10 @@ local MP = {
 }
 -- "1.2.0" vs "1.2.7" are compatible; a different major or minor is not
 function MP.versionsCompatible(a, b)
+    -- test builds (1.1.0-test.2) change between builds: they only play with the exact same build
+    if tostring(a or ""):find("-", 1, true) or tostring(b or ""):find("-", 1, true) then
+        return tostring(a) == tostring(b)
+    end
     local am, an = tostring(a or ""):match("^(%d+)%.(%d+)")
     local bm, bn = tostring(b or ""):match("^(%d+)%.(%d+)")
     return am ~= nil and am == bm and an == bn
@@ -1295,7 +1299,7 @@ local function startTransport(kind, role)
     if kind == "file" then
         MP.net = T.reliable(T.file(role))
         MP.me = role
-        if role == "client" then MP.nameSuffix = " (test)" end
+        if role == "client" and not MP.trailerName then MP.nameSuffix = " (test)" end
     else
         local st = T.steam()
         if not st then return false end
@@ -1610,6 +1614,7 @@ local function nowMs() return os.clock() * 1000 end
 local function heldNow(gm)
     local h, ad = nil, nil
     pcall(function() h = gm.HoldingItem; if h and h:IsValid() then ad = h:GetAddress() else h = nil end end)
+    if MP.devHold then pcall(function() if MP.devHold:IsValid() then h = MP.devHold; ad = h:GetAddress() end end) end
     local t = now()
     if ad ~= heldAddr or t - heldDescAt >= 1 then
         heldAddr, heldDescAt = ad, t
@@ -2017,6 +2022,388 @@ RegisterConsoleCommandGlobalHandler("dlt_mp_dev_cam", function(_, p)
     return true
 end)
 
+-- Dev (trailer): smooth camera moves around the midpoint of me and the first other player, in WORLD angles (so a shot
+-- doesn't depend on where anyone faces), easing in and out, pulled in front of any wall every frame.
+--   dlt_mp_dev_campath orbit <seconds> <radius> <height> <fromDeg> <toDeg>
+--   dlt_mp_dev_campath push  <seconds> <deg> <height> <fromRadius> <toRadius>
+--   dlt_mp_dev_campath crane <seconds> <deg> <radius> <fromHeight> <toHeight>
+-- Each logs "TRAILER shot <mode> start/end" with the time, for cutting the recording.
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_campath", function(_, p)
+    ExecuteInGameThread(function()
+        local gm, pc = Core.gameManager(), Core.playerController()
+        if not (gm and pc and MP.dev) then return end
+        local mode, secs = p[1] or "orbit", tonumber(p[2]) or 6
+        local a, b, c, d = tonumber(p[3]) or 300, tonumber(p[4]) or 170, tonumber(p[5]) or 0, tonumber(p[6]) or 60
+        local function center()
+            if MP.camCenter then return MP.camCenter[1], MP.camCenter[2], MP.camCenter[3] end
+            local l = gm:K2_GetActorLocation()
+            for _, peer in pairs(MP.peers) do
+                if peer.pos then return (l.X + peer.pos.x) / 2, (l.Y + peer.pos.y) / 2, (l.Z + peer.pos.z + 90) / 2 end
+            end
+            return l.X, l.Y, l.Z
+        end
+        if not MP.devCam or not Core.valid(MP.devCam) then
+            local cls = StaticFindObject("/Script/Engine.CameraActor")
+            local l = gm:K2_GetActorLocation()
+            local xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = l.X, Y = l.Y, Z = l.Z + 200 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+            local gps = Core.gameplayStatics()
+            pcall(function() MP.devCam = gps:BeginDeferredActorSpawnFromClass(gm, cls, xf, 1, nil, 0); gps:FinishSpawningActor(MP.devCam, xf, 0) end)
+            pcall(function() MP.devCam.CameraComponent:SetFieldOfView(75) end)
+        end
+        if not Core.valid(MP.devCam) then log("campath: no camera"); return end
+        MP.selfPuppet = true
+        pcall(function() pc:SetViewTargetWithBlend(MP.devCam, 0, 0, 0, false) end)
+        MP.camPathId = (MP.camPathId or 0) + 1
+        local id, t0 = MP.camPathId, os.clock()
+        log("TRAILER shot %s start %.3f", mode, os.clock())
+        local function ease(t) return t * t * (3 - 2 * t) end
+        local function step()
+            if MP.camPathId ~= id or not Core.valid(MP.devCam) then return end
+            local t = math.min(1, (os.clock() - t0) / secs)
+            local k = ease(t)
+            local mx, my, mz = center()
+            local deg, rad, h
+            if mode == "orbit" then deg, rad, h = c + (d - c) * k, a, b
+            elseif mode == "push" then deg, h, rad = a, b, c + (d - c) * k
+            else deg, rad, h = a, b, c + (d - c) * k end
+            local r = math.rad(deg)
+            local tx, ty, tz = mx + math.cos(r) * rad, my + math.sin(r) * rad, mz + h
+            -- stay in front of walls / under roofs: trace from the subject out to the camera spot
+            pcall(function()
+                local hit, out = Core.ksl():LineTraceSingle(pc, { X = mx, Y = my, Z = mz + 40 }, { X = tx, Y = ty, Z = tz }, 0, false,
+                    { gm }, 0, {}, true, { R = 1, G = 0, B = 0, A = 1 }, { R = 0, G = 1, B = 0, A = 1 }, 0)
+                if hit and out and type(out.Distance) == "number" then
+                    local full = math.sqrt((tx - mx) ^ 2 + (ty - my) ^ 2 + (tz - mz - 40) ^ 2)
+                    local f = math.max(0.25, (out.Distance - 35) / full)
+                    tx, ty, tz = mx + (tx - mx) * f, my + (ty - my) * f, mz + 40 + (tz - mz - 40) * f
+                end
+            end)
+            local yaw = math.deg(math.atan(my - ty, mx - tx))
+            local pitch = -math.deg(math.atan(tz - mz, math.sqrt((mx - tx) ^ 2 + (my - ty) ^ 2)))
+            pcall(function() MP.devCam:K2_SetActorLocationAndRotation({ X = tx, Y = ty, Z = tz }, { Pitch = pitch, Yaw = yaw, Roll = 0 }, false, {}, false) end)
+            if t < 1 then ExecuteWithDelay(16, step) else log("TRAILER shot %s end %.3f", mode, os.clock()) end
+        end
+        step()
+    end)
+    return true
+end)
+-- Dev (trailer): game HUD off/on (the mod's own chat feed stays), and the name other players see on my tag
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_hud", function(_, p)
+    ExecuteInGameThread(function()
+        local vis = (p[1] == "on") and 4 or 1 -- SelfHitTestInvisible / Collapsed
+        MP.trailer = p[1] ~= "on"
+        local n = 0
+        for _, w in ipairs(FindAllOf("HUDUI_C") or {}) do
+            if w:IsValid() then pcall(function() w:SetVisibility(vis) end); n = n + 1 end
+        end
+        log("hud %s (%d)", p[1] or "off", n)
+    end)
+    return true
+end)
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_name", function(_, p)
+    if MP.dev and p[1] then MP.myName = table.concat(p, " "); MP.trailerName = true; log("name -> %s", MP.myName) end
+    return true
+end)
+-- Dev (trailer): pin the camera's subject point. "here" = midpoint of the players now, "x y z" = a world point,
+-- "off" = follow the players again.
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_camcenter", function(_, p)
+    ExecuteInGameThread(function()
+        if p[1] == "off" then MP.camCenter = nil
+        elseif p[1] == "self" then
+            local gm = Core.gameManager()
+            if not gm then return end
+            local l = gm:K2_GetActorLocation()
+            MP.camCenter = { l.X + (tonumber(p[2]) or 0), l.Y + (tonumber(p[3]) or 0), l.Z + (tonumber(p[4]) or 0) }
+        elseif p[1] == "here" then
+            local gm = Core.gameManager()
+            if not gm then return end
+            local l = gm:K2_GetActorLocation()
+            local c = { l.X, l.Y, l.Z }
+            for _, peer in pairs(MP.peers) do
+                if peer.pos then c = { (l.X + peer.pos.x) / 2, (l.Y + peer.pos.y) / 2, (l.Z + peer.pos.z + 90) / 2 }; break end
+            end
+            MP.camCenter = c
+        else MP.camCenter = { tonumber(p[1]) or 0, tonumber(p[2]) or 0, tonumber(p[3]) or 0 } end
+        log("cam center %s", MP.camCenter and string.format("%.0f %.0f %.0f", MP.camCenter[1], MP.camCenter[2], MP.camCenter[3]) or "follow")
+    end)
+    return true
+end)
+-- Dev (trailer): walk my character to a WORLD point (x y) at <speed> cm/s, facing the way it walks, then turn to face
+-- <faceX faceY> if given. Moves are swept, so walls stop it rather than letting it pass through.
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_walkto", function(_, p)
+    local tx, ty, speed = tonumber(p[1]), tonumber(p[2]), tonumber(p[3]) or 250
+    local fx, fy = tonumber(p[4]), tonumber(p[5])
+    if not (tx and ty) then return true end
+    MP.walkId = (MP.walkId or 0) + 1
+    if speed >= 2000 then -- teleport (no sweep: through closed doors), then face the given point
+        ExecuteInGameThread(function()
+            local gm, pc = Core.gameManager(), Core.playerController()
+            if not gm then return end
+            local l = gm:K2_GetActorLocation()
+            pcall(function() gm:K2_SetActorLocation({ X = tx, Y = ty, Z = l.Z + 5 }, false, {}, true) end)
+            if fx and fy and pc then pcall(function() pc:SetControlRotation({ Pitch = -5, Yaw = math.deg(math.atan(fy - ty, fx - tx)), Roll = 0 }) end) end
+            log("walkto teleported to %.0f %.0f", tx, ty)
+        end)
+        return true
+    end
+    local id, last = MP.walkId, os.clock()
+    local function step()
+        if MP.walkId ~= id then return end
+        local gm, pc = Core.gameManager(), Core.playerController()
+        if not (gm and pc) then return end
+        local now = os.clock()
+        local dt = math.min(0.1, now - last); last = now
+        local l = gm:K2_GetActorLocation()
+        local dx, dy = tx - l.X, ty - l.Y
+        local d = math.sqrt(dx * dx + dy * dy)
+        local mv = speed * dt
+        if d <= mv + 1 then
+            pcall(function() gm:K2_SetActorLocation({ X = tx, Y = ty, Z = l.Z }, true, {}, true) end)
+            if fx and fy then pcall(function() pc:SetControlRotation({ Pitch = -15, Yaw = math.deg(math.atan(fy - ty, fx - tx)), Roll = 0 }) end) end
+            log("walkto done at %.0f %.0f", tx, ty)
+            return
+        end
+        pcall(function()
+            gm:K2_SetActorLocation({ X = l.X + dx / d * mv, Y = l.Y + dy / d * mv, Z = l.Z }, true, {}, true)
+            pc:SetControlRotation({ Pitch = -10, Yaw = math.deg(math.atan(dy, dx)), Roll = 0 })
+        end)
+        ExecuteWithDelay(16, function() ExecuteInGameThread(step) end)
+    end
+    ExecuteInGameThread(step)
+    return true
+end)
+-- Dev (demo): walk for real (the pawn's own movement input, so the game animates and the camera follows) to a
+-- WORLD point x y, turning the view smoothly toward the walk direction; then look at <faceX faceY> if given.
+--   dlt_mp_dev_go <x> <y> [faceX faceY] [speed 0..1]
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_go", function(_, p)
+    local tx, ty = tonumber(p[1]), tonumber(p[2])
+    local fx, fy, sp = tonumber(p[3]), tonumber(p[4]), tonumber(p[5]) or 0.55
+    if not (tx and ty) then return true end
+    MP.goId = (MP.goId or 0) + 1
+    local id, t0 = MP.goId, os.clock()
+    ExecuteInGameThread(function()
+        local pc = Core.playerController()
+        if not pc then return end
+        local ig = false
+        pcall(function() ig = pc:IsMoveInputIgnored() end)
+        pcall(function() pc:ResetIgnoreMoveInput(); pc:SetIgnoreMoveInput(false) end)
+        pcall(function() Core.wbl():SetInputMode_GameOnly(pc, false) end)
+        local mm = "?"
+        pcall(function() mm = tostring(Core.gameManager().CharacterMovement.MovementMode) end)
+        log("go: move input was %s, movement mode %s", ig and "IGNORED" or "on", mm)
+    end)
+    local function turnTo(pc, yaw, rate)
+        pcall(function()
+            local r = pc:GetControlRotation()
+            local d = (yaw - r.Yaw + 540) % 360 - 180
+            local pitch = r.Pitch > 180 and r.Pitch - 360 or r.Pitch
+            pc:SetControlRotation({ Pitch = pitch * 0.9 - 4 * 0.1, Yaw = r.Yaw + d * rate, Roll = 0 })
+        end)
+    end
+    local function step()
+        if MP.goId ~= id then return end
+        local gm, pc = Core.gameManager(), Core.playerController()
+        if not (gm and pc) then return end
+        local l = gm:K2_GetActorLocation()
+        local dx, dy = tx - l.X, ty - l.Y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d < 25 or os.clock() - t0 > 20 then
+            if fx and fy then
+                local yaw = math.deg(math.atan(fy - l.Y, fx - l.X))
+                local n = 0
+                local function face()
+                    n = n + 1
+                    local pc2 = Core.playerController()
+                    if pc2 and MP.goId == id and n < 90 then turnTo(pc2, yaw, 0.05); ExecuteWithDelay(16, function() ExecuteInGameThread(face) end) end
+                end
+                face()
+            end
+            pcall(function() if MP.goSpeed0 then gm.CharacterMovement.MaxWalkSpeed = MP.goSpeed0 end end)
+            log("go done at %.0f %.0f", l.X, l.Y)
+            return
+        end
+        turnTo(pc, math.deg(math.atan(dy, dx)), 0.1)
+        if not MP.goNav or MP.goNav ~= id then
+            -- path-following walk on the level's nav mesh (the game animates it like a player walking)
+            MP.goNav = id
+            pcall(function()
+                local cm = gm.CharacterMovement
+                MP.goSpeed0 = MP.goSpeed0 or cm.MaxWalkSpeed
+                cm.MaxWalkSpeed = 170 * (sp / 0.55)
+            end)
+            local ok = pcall(function()
+                StaticFindObject("/Script/AIModule.Default__AIBlueprintHelperLibrary"):SimpleMoveToLocation(pc, { X = tx, Y = ty, Z = l.Z })
+            end)
+            log("go: nav move %s", ok and "started" or "failed")
+        end
+        ExecuteWithDelay(16, function() ExecuteInGameThread(step) end)
+    end
+    ExecuteInGameThread(step)
+    return true
+end)
+-- Dev (demo): keep the view smoothly on the partner (their chest) until "off"
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_track", function(_, p)
+    MP.trackId = (MP.trackId or 0) + 1
+    if p[1] == "off" then return true end
+    local id = MP.trackId
+    local function step()
+        if MP.trackId ~= id then return end
+        local gm, pc = Core.gameManager(), Core.playerController()
+        if gm and pc then
+            for _, peer in pairs(MP.peers) do
+                if peer.pos then
+                    pcall(function()
+                        local l, r = gm:K2_GetActorLocation(), pc:GetControlRotation()
+                        local dx, dy, dz = peer.pos.x - l.X, peer.pos.y - l.Y, (peer.pos.z + 120) - (l.Z + 60)
+                        local yaw = math.deg(math.atan(dy, dx))
+                        local pitch = math.deg(math.atan(dz, math.sqrt(dx * dx + dy * dy)))
+                        local cp = r.Pitch > 180 and r.Pitch - 360 or r.Pitch
+                        local d = (yaw - r.Yaw + 540) % 360 - 180
+                        pc:SetControlRotation({ Pitch = cp + (pitch - cp) * 0.08, Yaw = r.Yaw + d * 0.08, Roll = 0 })
+                    end)
+                    break
+                end
+            end
+        end
+        ExecuteWithDelay(16, function() ExecuteInGameThread(step) end)
+    end
+    ExecuteInGameThread(step)
+    return true
+end)
+-- Dev (trailer): hide placed props whose class name contains <text> within <radius> cm of me (e.g. a fan in the shot)
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_hideprop", function(_, p)
+    ExecuteInGameThread(function()
+        local gm = Core.gameManager()
+        if not (gm and p[1]) then return end
+        local want, rad = p[1]:lower(), tonumber(p[2]) or 800
+        local l = gm:K2_GetActorLocation()
+        local n = 0
+        for _, a in ipairs(FindAllOf("Actor") or {}) do
+            if a:IsValid() then
+                local ok, name = pcall(function() return a:GetClass():GetFName():ToString() end)
+                if ok and name and name:lower():find(want, 1, true) then
+                    local al = a:K2_GetActorLocation()
+                    if (al.X - l.X) ^ 2 + (al.Y - l.Y) ^ 2 < rad * rad then
+                        pcall(function() a:SetActorHiddenInGame(true) end); n = n + 1
+                        log("hid %s at %.0f %.0f", name, al.X, al.Y)
+                    end
+                end
+            end
+        end
+        log("hideprop %s: %d hidden", want, n)
+    end)
+    return true
+end)
+-- Dev: list placed actor classes near me (to find a prop's class name)
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_near", function(_, p)
+    ExecuteInGameThread(function()
+        local gm = Core.gameManager()
+        if not gm then return end
+        local rad = tonumber(p[1]) or 600
+        local l = gm:K2_GetActorLocation()
+        local seen = {}
+        for _, a in ipairs(FindAllOf("Actor") or {}) do
+            if a:IsValid() then
+                pcall(function()
+                    local al = a:K2_GetActorLocation()
+                    if (al.X - l.X) ^ 2 + (al.Y - l.Y) ^ 2 < rad * rad then
+                        local name = a:GetClass():GetFName():ToString()
+                        if not seen[name] then seen[name] = true; log("near: %s at %.0f %.0f %.0f", name, al.X, al.Y, al.Z) end
+                    end
+                end)
+            end
+        end
+    end)
+    return true
+end)
+-- Dev (grip review): camera at <fwd> <right> <up> cm from me in MY facing frame, looking at my centre + <lookUp> cm
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_camrel", function(_, p)
+    ExecuteInGameThread(function()
+        local gm, pc = Core.gameManager(), Core.playerController()
+        if not (gm and pc and MP.dev) then return end
+        local f, r, u, lu = tonumber(p[1]) or 150, tonumber(p[2]) or 0, tonumber(p[3]) or 0, tonumber(p[4]) or 0
+        local l = gm:K2_GetActorLocation()
+        local yaw = 0
+        pcall(function() yaw = pc:GetControlRotation().Yaw end)
+        local a = math.rad(yaw)
+        local fx, fy, rx, ry = math.cos(a), math.sin(a), -math.sin(a), math.cos(a)
+        local cx, cy, cz = l.X + fx * f + rx * r, l.Y + fy * f + ry * r, l.Z + u
+        local tx, ty, tz = l.X, l.Y, l.Z + lu
+        local cyaw = math.deg(math.atan(ty - cy, tx - cx))
+        local cp = math.deg(math.atan(tz - cz, math.sqrt((tx - cx) ^ 2 + (ty - cy) ^ 2)))
+        if not MP.devCam or not Core.valid(MP.devCam) then
+            local cls = StaticFindObject("/Script/Engine.CameraActor")
+            local xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = cx, Y = cy, Z = cz }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+            local gps = Core.gameplayStatics()
+            pcall(function() MP.devCam = gps:BeginDeferredActorSpawnFromClass(gm, cls, xf, 1, nil, 0); gps:FinishSpawningActor(MP.devCam, xf, 0) end)
+        end
+        if not Core.valid(MP.devCam) then return end
+        pcall(function() MP.devCam:K2_SetActorLocationAndRotation({ X = cx, Y = cy, Z = cz }, { Pitch = cp, Yaw = cyaw, Roll = 0 }, false, {}, false) end)
+        pcall(function() MP.devCam.CameraComponent:SetFieldOfView(tonumber(p[5]) or 50) end)
+        MP.selfPuppet = true
+        pcall(function() pc:SetViewTargetWithBlend(MP.devCam, 0, 0, 0, false) end)
+    end)
+    return true
+end)
+-- Dev (grip review): show <class path> as the item I hold on my own puppet (the item is spawned far below the map)
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_hold", function(_, p)
+    ExecuteInGameThread(function()
+        local gm = Core.gameManager()
+        if not (gm and MP.dev) then return end
+        if MP.devHold then pcall(function() if MP.devHold:IsValid() then MP.devHold:K2_DestroyActor() end end); MP.devHold = nil end
+        if not p[1] or p[1] == "off" then return end
+        local cls = Core.load(p[1])
+        if not (cls and cls:IsValid()) then pcall(LoadAsset, (p[1]:gsub("%.[^/]*$", ""))); cls = StaticFindObject(p[1]) end
+        if not (cls and cls:IsValid()) then log("hold: no class %s", p[1]); return end
+        local l = gm:K2_GetActorLocation()
+        local xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = l.X, Y = l.Y, Z = l.Z - 8000 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+        local gps, a = Core.gameplayStatics(), nil
+        pcall(function() a = gps:BeginDeferredActorSpawnFromClass(gm, cls, xf, 1, nil, 0); gps:FinishSpawningActor(a, xf, 0) end)
+        if not (a and a:IsValid()) then log("hold: spawn failed"); return end
+        pcall(function() a:SetActorHiddenInGame(true) end)
+        pcall(function() a:SetActorEnableCollision(false) end)
+        pcall(function() a.StaticMesh:SetSimulatePhysics(false) end)
+        MP.devHold = a
+        log("hold %s", p[1])
+    end)
+    return true
+end)
+-- Dev: list the mesh components of the dev-held item (why an item shows nothing on a puppet)
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_comps", function()
+    ExecuteInGameThread(function()
+        local a = MP.devHold
+        if not (a and a:IsValid()) then log("comps: no dev item"); return end
+        local addr = a:GetAddress()
+        local all = {}
+        for _, k in ipairs({ "StaticMeshComponent", "SkeletalMeshComponent", "InstancedStaticMeshComponent" }) do
+            for _, c in ipairs(FindAllOf(k) or {}) do
+                pcall(function() if c:GetOwner():GetAddress() == addr then all[#all + 1] = c end end)
+            end
+        end
+        log("comps: %d", #all)
+        for _, c in ipairs(all) do
+            local okc, errc = pcall(function()
+                local cc = c
+                local sm, nm = "", cc:GetClass():GetFName():ToString()
+                pcall(function() sm = cc.StaticMesh:GetFName():ToString() end)
+                pcall(function() if sm == "" then sm = "SK:" .. cc.SkeletalMeshAsset:GetFName():ToString() end end)
+                local vis, hid, bb = "?", "?", "?"
+                pcall(function() vis = tostring(cc:IsVisible()) end)
+                pcall(function() hid = tostring(cc.bHiddenInGame) end)
+                pcall(function() local b = cc.StaticMesh:GetBoundingBox(); bb = string.format("%.1f %.1f %.1f", b.Max.X - b.Min.X, b.Max.Y - b.Min.Y, b.Max.Z - b.Min.Z) end)
+                log("comp %s %s mesh=%s visible=%s hidden=%s size=%s", cc:GetFName():ToString(), nm, sm, vis, hid, bb)
+            end)
+            if not okc then log("comp error %s", tostring(errc)) end
+        end
+    end)
+    return true
+end)
+-- Dev (trailer): log the wall clock for cutting the recording
+RegisterConsoleCommandGlobalHandler("dlt_mp_dev_mark", function(_, p)
+    log("TRAILER mark %s %.3f", tostring(p[1]), os.clock())
+    return true
+end)
+
 -- Dev: turn the camera to face the first other player.
 RegisterConsoleCommandGlobalHandler("dlt_mp_dev_look", function()
     ExecuteInGameThread(function()
@@ -2289,6 +2676,24 @@ end)
 if not S.enabled() then log("disabled in Mods menu") else
     T.registerSteamId()
     pcall(steamEventHooks)
+    -- "Join game" / invite accepted in Steam while the game runs: the Blueprint delegates above can't be hooked
+    -- from Lua, so DLTHelper registers the Steam callbacks itself and hands us the lobby id here.
+    if type(DLTH_SteamJoin) == "function" then
+        log("steam join requests: %s", tostring(DLTH_SteamJoin("state")))
+        LoopInGameThreadWithDelay(500, function()
+            local ok, id = pcall(DLTH_SteamJoin)
+            if not ok or not id then return end
+            log("steam: join request from Steam -> lobby %s (role %s)", tostring(id), tostring(MP.role))
+            if MP.role then
+                if MP.lobby == id then return end
+                if MP.action and MP.action.notice then pcall(MP.action.notice, "Leave this session first to join that friend.") end
+                return
+            end
+            MP.join(id)
+        end)
+    else
+        log("steam join requests: DLTHelper too old (Join game only works when Steam starts the game)")
+    end
     local okPanel, Panel = pcall(require, "panel")
     if okPanel then
         Panel.init(MP, S)
@@ -2335,3 +2740,6 @@ Core.onNew("/Game/UI/MainMenu/UI_MainMenu.UI_MainMenu_C", function()
     return true
 end)
 log("loaded (protocol %d, version %s)", PROTO, MOD_VERSION)
+
+-- last line: nothing of this mod runs on the game thread before main.lua is done (see Core.start in DLT/core.lua)
+Core.start()

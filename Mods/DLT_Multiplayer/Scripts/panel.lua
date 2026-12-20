@@ -50,13 +50,71 @@ local function friendsHosting()
             local gid, ip, port, qport, lobby = {}, {}, {}, {}, {}
             local playing = fr:GetFriendGamePlayed(id, gid, ip, port, qport, lobby)
             if playing and lobby.Id64 and lobby.Id64 ~= 0 and gid.Id64 and (gid.Id64 & 0xFFFFFF) == APP_ID then
-                table.insert(out, { name = fr:GetFriendPersonaName(id):ToString(), lobby = T.peerOf(lobby) })
+                table.insert(out, { name = fr:GetFriendPersonaName(id):ToString(), lobby = T.peerOf(lobby), id = T.peerOf(id) })
             end
         end
     end)
+    table.sort(out, function(a, b) return a.name:lower() < b.name:lower() end) -- steady order between refreshes
     return out
 end
+local FRIENDS_EVERY = 5 -- seconds: the list re-scans by itself while the screen is open (user 2026-12-19)
 local friendsCache, friendsAt = {}, -100
+local function wall() return os.time() end
+
+----------------------------------------------------------------- Steam avatars
+-- SteamCore's GetMediumFriendAvatar gives the 64x64 avatar as a texture once Steam has it (nil while it is
+-- still downloading: the 5 s refresh asks again). Shown at 40x40 with slightly rounded corners, in front of
+-- the name. Without a picture yet: a dark rounded square with the name's first letter, same size.
+local AVATAR = 40
+local avatars = {} -- steam id string -> UTexture2D
+local function avatarTex(id)
+    if not id then return nil end
+    local t = avatars[id]
+    if t then
+        local ok, v = pcall(function() return t:IsValid() end)
+        if ok and v then return t end
+        avatars[id] = nil
+    end
+    pcall(function()
+        T.registerSteamId()
+        local tex = FindFirstOf("Friends"):GetMediumFriendAvatar(T.sid(id))
+        if tex and type(tex) == "userdata" and tex:IsValid() then avatars[id] = tex end
+    end)
+    return avatars[id]
+end
+local function avatarWidget(tree, id, name)
+    local sb = UI.new(UI.C.SizeBox, tree)
+    sb:SetWidthOverride(AVATAR)
+    sb:SetHeightOverride(AVATAR)
+    local tex = avatarTex(id)
+    local shown = false
+    if tex then
+        pcall(function()
+            local img = UI.new("/Script/UMG.Image", tree)
+            local b = img.Brush
+            b.DrawAs = 4 -- RoundedBox: draws the texture with rounded corners
+            b.OutlineSettings.RoundingType = 0
+            b.OutlineSettings.CornerRadii = { X = 6, Y = 6, Z = 6, W = 6 }
+            b.OutlineSettings.Width = 0
+            img:SetBrushFromTexture(tex, false)
+            img:SetDesiredSizeOverride({ X = AVATAR, Y = AVATAR })
+            sb:SetContent(img)
+            shown = true
+        end)
+    end
+    if not shown then
+        local ph = UI.border(tree, { R = 0.13, G = 0.13, B = 0.13, A = 1 })
+        UI.roundBrush(ph, 6)
+        pcall(function() ph:SetBrushColor({ R = 0.13, G = 0.13, B = 0.13, A = 1 }) end)
+        pcall(function() ph:SetPadding({ Left = 0, Top = 0, Right = 0, Bottom = 0 }) end)
+        pcall(function() ph:SetHorizontalAlignment(2); ph:SetVerticalAlignment(2) end)
+        local g = UI.text(tree, tostring(name or "?"):sub(1, 1):upper(), 20, COL.dim)
+        pcall(function() g:SetJustification(1) end)
+        ph:SetContent(g)
+        sb:SetContent(ph)
+    end
+    return sb, shown
+end
 
 ----------------------------------------------------------------- helpers
 local function sizeBox(tree, child, w, h)
@@ -83,6 +141,24 @@ local function row(tree, box, label, right, rightColor)
         pcall(function() s:SetVerticalAlignment(2) end)
     end
     return h
+end
+
+-- row() with the player's Steam avatar in front of the name; returns the row and whether the picture showed
+local function avatarRow(tree, box, id, label, right, rightColor)
+    local h = UI.new(UI.C.HBox, tree)
+    UI.pad(UI.add(box, h), 0, 4, 0, 4)
+    local av, shown = avatarWidget(tree, id, label)
+    local sa = UI.add(h, av)
+    pcall(function() sa:SetVerticalAlignment(2) end)
+    local l = UI.add(h, UI.text(tree, label, 26, COL.white), true)
+    pcall(function() l:SetVerticalAlignment(2) end)
+    UI.pad(l, 14, 0, 0, 0)
+    if right then
+        local w = type(right) == "string" and UI.text(tree, right, 26, rightColor or COL.dim) or right
+        local s = UI.add(h, w)
+        pcall(function() s:SetVerticalAlignment(2) end)
+    end
+    return h, shown
 end
 
 -- Clipboard: this build reflects no clipboard function (no ClipboardCopy in the engine dump), so a tiny script goes
@@ -135,6 +211,7 @@ end
 local function forget()
     if not win then return end
     pcall(function() win.poller:clear() end)
+    if win.fpoller then pcall(function() win.fpoller:clear() end) end
     if win.loop then pcall(CancelDelayedAction, win.loop) end
     win = nil
 end
@@ -143,6 +220,7 @@ local function close()
     if not win then return end
     if win.gen ~= UI.gen then forget(); return end
     win.poller:clear()
+    if win.fpoller then win.fpoller:clear() end
     if win.loop then CancelDelayedAction(win.loop) end
     pcall(function() if win.root.widget:IsValid() then win.root.widget:RemoveFromParent() end end)
     if win.restoreMenus then win.restoreMenus() end
@@ -154,6 +232,42 @@ local function close()
             pc.bShowMouseCursor = false
         end
     end)
+end
+
+----------------------------------------------------------------- friends hosting list
+-- (re)draws only the "Friends hosting" rows; rescan = ask Steam again first
+local function idsSig(list)
+    local s = {}
+    for _, f in ipairs(list) do s[#s + 1] = tostring(f.id) .. ":" .. tostring(f.lobby) .. ":" .. tostring(f.name) end
+    return table.concat(s, "|")
+end
+function Panel.fillFriends(rescan)
+    if not (win and win.friendsBox and win.gen == UI.gen) then return end
+    if rescan then friendsCache, friendsAt = friendsHosting(), wall() end
+    local tree, box = win.root.tree, win.friendsBox
+    pcall(function() box:ClearChildren() end)
+    if win.fpoller then win.fpoller:clear() else win.fpoller = UI.poller() end
+    win.friendsMissing = {}
+    if #friendsCache == 0 then
+        UI.add(box, UI.text(tree, "No friends are hosting right now. This list updates by itself.", 22, COL.dim))
+    end
+    for _, f in ipairs(friendsCache) do
+        local b = UI.gameButton(tree, "Join", "normal", 22, 18, 3)
+        local _, shown = avatarRow(tree, box, f.id, f.name, b)
+        if not shown and f.id then win.friendsMissing[#win.friendsMissing + 1] = f.id end
+        win.fpoller:onClick(b, function()
+            MP.join(f.lobby)
+            ExecuteWithDelay(150, function() ExecuteInGameThread(function() if win and Panel.rebuild then Panel.rebuild() end end) end)
+        end)
+    end
+    win.fpoller:start()
+    win.friendsSig = idsSig(friendsCache)
+end
+
+-- true when Steam now has a picture for one of these ids (so the rows showing a letter can be redrawn)
+local function anyAvatarArrived(ids)
+    for _, id in ipairs(ids or {}) do if avatarTex(id) then return true end end
+    return false
 end
 
 ----------------------------------------------------------------- content
@@ -209,14 +323,12 @@ local function build()
         end)
 
         heading(tree, body, "Friends hosting")
-        if os.clock() - friendsAt > 10 then friendsCache, friendsAt = friendsHosting(), os.clock() end
-        if #friendsCache == 0 then UI.add(body, UI.text(tree, "No friends are hosting right now.", 22, COL.dim)) end
-        for _, f in ipairs(friendsCache) do
-            local b = UI.gameButton(tree, "Join", "normal", 22, 18, 3)
-            row(tree, body, f.name, b)
-            win.poller:onClick(b, function() MP.join(f.lobby); refreshSoon() end)
-        end
+        -- its own box and click watcher: the 5 s re-scan redraws only this list, never the code box being typed in
+        win.friendsBox = UI.new(UI.C.VBox, tree)
+        UI.add(body, win.friendsBox)
+        Panel.fillFriends(wall() - friendsAt >= FRIENDS_EVERY)
     else
+        win.friendsBox = nil
         if MP.role == "host" then
             if MP.lobby then action("Invite friends", "primary", MP.invite) end
             action("End session", "normal", MP.leave)
@@ -254,10 +366,16 @@ local function build()
             UI.pad(UI.add(body, UI.text(tree, "Same Steam account as the host: connected through this PC.", 18, COL.dim)), 0, 10, 0, 0)
         end
         heading(tree, body, "Players")
-        row(tree, body, MP.myName .. " (you)", MP.role == "host" and "Host" or "")
+        win.missingIds = {}
+        local function prow(id, label, tag)
+            local _, shown = avatarRow(tree, body, id, label, tag)
+            if not shown and id then win.missingIds[#win.missingIds + 1] = id end
+        end
+        local selfId = MP.me and tostring(MP.me):match("^%d+$") and MP.me or nil
+        prow(selfId, MP.myName .. " (you)", MP.role == "host" and "Host" or "")
         for peer, p in pairs(MP.peers) do
             local tag = peer == MP.hostId and "Host" or (p.ready and "In game" or "Joining...")
-            row(tree, body, p.name or peer, tag)
+            prow(tostring(peer):match("^%d+$") and peer or nil, p.name or peer, tag)
         end
     end
 
@@ -318,10 +436,22 @@ local function open()
         if MP.loading then return end
         local sig = tostring(MP.status) .. tostring(MP.role) .. tostring(MP.eventSeq) .. tostring(MP.joinError) .. tostring(MP.lobby)
         for peer, p in pairs(MP.peers) do sig = sig .. tostring(peer) .. tostring(p.ready) end
-        if sig ~= last then last = sig; build() end
+        if sig ~= last then last = sig; build(); return end
+        -- every 5 s: re-ask Steam who is hosting (no reopening the screen) and redraw that list when it
+        -- changed or a missing avatar has arrived; in a session, redraw for avatars that came in late
+        local t = wall()
+        if t - (win.avatarCheckAt or 0) < FRIENDS_EVERY then return end
+        win.avatarCheckAt = t
+        if not MP.role and win.friendsBox then
+            friendsCache, friendsAt = friendsHosting(), t
+            if idsSig(friendsCache) ~= win.friendsSig or anyAvatarArrived(win.friendsMissing) then Panel.fillFriends(false) end
+        elseif MP.role and anyAvatarArrived(win.missingIds) then
+            build()
+        end
     end))
 end
 Panel.open, Panel.close = open, close
+Panel.rebuild = function() if win and win.gen == UI.gen then build() end end
 function Panel.isOpen()
     if not win or win.gen ~= UI.gen then return false end
     local ok, v = pcall(function() return win.root.widget:IsValid() end)

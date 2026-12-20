@@ -17,32 +17,35 @@ local G = {
     categories = {
         -- bag pinched at the top seam, hanging in front of the stomach, face (strain colour) toward the viewer
         baggie       = { grip = "origin", loc = { -27.4, 3.9, 7.1 }, rot = { 66.8, -58.0, 132.3 }, scale = 0.8, pose = "carry_front",
-                         hands = { mode = "palm", rot = { 0, 0, -35 } } },      -- 10 g bag, 38x12x30 cm
+                         hands = { mode = "pinch_top", rot = { 90, 90, 0 } } },    -- 10 g bag, 38x12x30 cm: finger ends on the top seam, hanging straight down beside the leg (0,90,0 lay flat at the hip)
         baggie_5g    = { grip = "origin", loc = { -23.0, 3.2, 6.4 }, rot = { 66.8, -58.0, 132.3 }, scale = 0.8, pose = "carry_front",
-                         hands = { mode = "palm", rot = { 0, 0, -35 } } },      -- 17x8x25 cm
+                         hands = { mode = "pinch_top", rot = { 90, 90, 0 } } },    -- 17x8x25 cm
         baggie_1g    = { grip = "origin", loc = { -18.1, 2.6, 5.0 }, rot = { 66.8, -58.0, 132.3 }, scale = 0.8, pose = "carry_front",
-                         hands = { mode = "palm", rot = { 0, 0, -35 } } },      -- 16x3x20 cm
+                         hands = { mode = "pinch_top", rot = { 90, 90, 0 } } },    -- 16x3x20 cm
         -- 100 g / 1 kg brick lying flat on the right palm, long side pointing forward
         package      = { grip = "origin", loc = { 0.0, 0.1, -0.3 }, rot = { -16.9, -102.7, 106.2 }, scale = 1, pose = "carry_front",
-                         hands = { mode = "palm" } },
+                         hands = { mode = "side", rot = { 0, 0, 90 } } },   -- standing up, gripped on its right side front to back
+        -- 1 kg brick: two hands under it at the waist
+        package_big  = { grip = "origin", loc = { 0.0, 0.1, -0.3 }, rot = { -16.9, -102.7, 106.2 }, scale = 1, pose = "two_hand",
+                         hands = { mode = "under", spread = 0.9, off = { 0, 4, -8 } } },
         -- box of empty baggies / foil roll holder: on both palms, label facing out
         baggie_box   = { grip = "origin", loc = { -0.5, -3.5, -1.9 }, rot = { 59.7, -83.7, 103.4 }, scale = 1, pose = "two_hand",
-                         hands = { mode = "under", spread = 0.8 } },
+                         hands = { mode = "sides", hz = -6, hy = -6, off = { 0, 2, -10 } } },   -- gripped on its sides near the bottom, at the waist
         -- seed pack upright on the palm, printed face toward the viewer
         seeds        = { grip = "origin", loc = { -8.4, 1.2, 2.4 }, rot = { -16.9, -102.7, 106.3 }, scale = 1, pose = "carry_front",
-                         hands = { mode = "palm", rot = { 0, 90, 0 } } },
+                         hands = { mode = "side", rot = { 0, 90, 0 } } },   -- standing up, gripped on its right side front to back
         -- top handle in the fist, spout forward, can hanging at the right side
         watering_can = { grip = "origin", loc = { -10.1, -43.0, -5.9 }, rot = { -14.5, -16.5, 91.2 }, scale = 1, pose = "carry_low",
                          hands = { mode = "handle", at = { -4, 0, 44 }, rot = { 0, 90, 0 }, off = { 0, 0, -5 } } },
         -- sledge hammer carried hanging at the side: fist on the handle ~25 cm from its end, handle vertical, head down
         tool         = { grip = "origin", loc = { -12.4, 3.6, -0.8 }, rot = { 75.6, -11.8, 94.6 }, scale = 1, pose = "carry_low",
-                         hands = { mode = "handle", at = { 0, -26, 0 }, rot = { 0, 0, 90 } } },
+                         hands = { mode = "handle", at = { 0, 26, 0 }, rot = { 0, 0, 125 } } },   -- by the neck, head under the fist, handle angled up in front of the arm
         -- harvested / dried plant held by the stem (mesh pivot), leaves hanging down at the side
         weed         = { grip = "origin", loc = { -1.5, 0.3, -5.8 }, rot = { 1.2, -106.2, 14.4 }, scale = 1, pose = "carry_low",
-                         hands = { mode = "handle", at = { 0, 0, 0 } } },
+                         hands = { mode = "handle", at = { 0, 0, 0 }, rot = { -90, 0, 0 }, off = { -16, 4, 0 } } },   -- by the stem, leaves hanging down   -- out from the thigh
         -- untreated meth jar (30x30x42): both hands on its sides
         meth_jar     = { grip = "origin", loc = { -19.9, -3.4, -0.7 }, rot = { 59.7, -83.7, 103.4 }, scale = 1, pose = "two_hand",
-                         hands = { mode = "sides" } },
+                         hands = { mode = "sides", hz = -10, off = { 0, 2, -6 } } },   -- hands on the jar body, not its top
         -- finished meth tray (41x68 pan): flat on both palms, long side across the body
         meth_tray    = { grip = "origin", loc = { -0.6, -3.4, -2.0 }, rot = { -29.4, -99.1, 97.7 }, scale = 1, pose = "two_hand",
                          hands = { mode = "under", spread = 1.0 } },
@@ -51,15 +54,15 @@ local G = {
                          hands = { mode = "handle", at = { 0, 0, 46 } } },
         -- 50 cm cardboard boxes: bottom face resting on both palms
         big_box      = { grip = "origin", loc = { -0.8, -5.2, -2.9 }, rot = { 59.7, -83.7, 103.5 }, scale = 1, pose = "two_hand",
-                         hands = { mode = "under", spread = 1.0 } },
+                         hands = { mode = "sides", hz = -14, hy = -12, off = { 0, 2, -12 } } },   -- arms down, hands on the lower sides
         -- anything else (bomb, unknown): middle of the item on the right palm
         small        = { grip = "origin", loc = { -18.5, -2.5, 4.1 }, rot = { -16.9, -102.7, 106.2 }, scale = 1, pose = "carry_front",
-                         hands = { mode = "palm" } },
+                         hands = { mode = "palm", off = { 0, 10, 0 } } },
     },
     fallback = "small",
     classes = {
         Item_1gBaggie_C = "baggie_1g", Item_5gBaggie_C = "baggie_5g", Item_10gBaggie_C = "baggie",
-        Item_100gPackage_C = "package", Item_1000gPackage_C = "package", Item_DrugPackage_C = "package",
+        Item_100gPackage_C = "package", Item_1000gPackage_C = "package_big", Item_DrugPackage_C = "package",
         PickupItem_PackagedDrugs_C = "package", PickupItem_PackagedWeed_C = "package", Item_DistributorPackage_C = "package",
         Item_1gBaggieBox_C = "baggie_box", Item_5gBaggieBox_C = "baggie_box", Item_10gBaggieBox_C = "baggie_box",
         Item_100gPackageBox_C = "baggie_box", Item_1000gPackageBox_C = "baggie_box",

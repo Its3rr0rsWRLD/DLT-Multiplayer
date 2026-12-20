@@ -294,6 +294,96 @@ function D.init(MP)
         end)
         return true
     end)
+    -- dlt_dev_scenedump <file> [radius=4000]: every visible mesh component within radius of me (mesh asset, world
+    -- transform, materials, owner class; instanced meshes per instance) + lights + me, as JSON lines, for Blender.
+    RegisterConsoleCommandGlobalHandler("dlt_dev_scenedump", function(_, p)
+        ExecuteInGameThread(function()
+            local gm = Core.gameManager()
+            if not gm then return end
+            local file, rad = p[1] or "C:/DLT-mod/trailer/scene_dump.jsonl", tonumber(p[2]) or 4000
+            local me = gm:K2_GetActorLocation()
+            local f = io.open(file, "w")
+            if not f then log("scenedump: cannot open %s", file); return end
+            local function q(s) return '"' .. tostring(s):gsub('\\', '/'):gsub('"', "'") .. '"' end
+            local function path(o)
+                local ok, n = pcall(function() return o:GetFullName() end)
+                if not ok or not n then return "" end
+                return (n:match("%s(%S+)$") or n)
+            end
+            local function xf(loc, rot, sc)
+                return string.format('"loc":[%.3f,%.3f,%.3f],"rot":[%.4f,%.4f,%.4f],"scale":[%.4f,%.4f,%.4f]',
+                    loc.X, loc.Y, loc.Z, rot.Pitch, rot.Yaw, rot.Roll, sc.X, sc.Y, sc.Z)
+            end
+            local n, ni = 0, 0
+            for _, cls in ipairs({ "StaticMeshComponent" }) do
+                for _, c in ipairs(FindAllOf(cls) or {}) do
+                    pcall(function()
+                        if not c:IsValid() then return end
+                        local l = c:K2_GetComponentLocation()
+                        if (l.X - me.X) ^ 2 + (l.Y - me.Y) ^ 2 > rad * rad then return end
+                        local vis = c:IsVisible()
+                        local owner = c:GetOwner()
+                        local hidden = owner and owner:IsValid() and owner.bHidden
+                        if not vis or hidden then return end
+                        local mesh = cls == "StaticMeshComponent" and c.StaticMesh or c.SkeletalMesh
+                        if not mesh or not mesh:IsValid() then return end
+                        local mats = {}
+                        local nm = 0
+                        pcall(function() nm = c:GetNumMaterials() end)
+                        for i = 0, nm - 1 do
+                            local m = c:GetMaterial(i)
+                            mats[#mats + 1] = q(m and m:IsValid() and path(m) or "")
+                        end
+                        local oc = owner and owner:IsValid() and owner:GetClass():GetFName():ToString() or ""
+                        local cname = c:GetFName():ToString()
+                        local inst = 0
+                        pcall(function() inst = c:GetInstanceCount() end)
+                        local head = string.format('{"kind":%s,"mesh":%s,"owner":%s,"comp":%s,"mats":[%s],', q(cls), q(path(mesh)), q(oc), q(cname), table.concat(mats, ","))
+                        if inst > 0 then
+                            for i = 0, inst - 1 do
+                                local t = {}
+                                local ok = pcall(function() c:GetInstanceTransform(i, t, true) end)
+                                local tr = t.Translation and t or (t[1] or t)
+                                if ok and tr.Translation then
+                                    -- quaternion -> rotator is done in Blender from the quat
+                                    f:write(head, string.format('"inst":%d,"quat":[%.5f,%.5f,%.5f,%.5f],"loc":[%.3f,%.3f,%.3f],"scale":[%.4f,%.4f,%.4f]}\n', i,
+                                        tr.Rotation.X, tr.Rotation.Y, tr.Rotation.Z, tr.Rotation.W, tr.Translation.X, tr.Translation.Y, tr.Translation.Z,
+                                        tr.Scale3D.X, tr.Scale3D.Y, tr.Scale3D.Z))
+                                    ni = ni + 1
+                                end
+                            end
+                        else
+                            f:write(head, xf(l, c:K2_GetComponentRotation(), c:K2_GetComponentScale()), "}\n")
+                            n = n + 1
+                        end
+                    end)
+                end
+            end
+            for _, cls in ipairs({}) do
+                for _, c in ipairs(FindAllOf(cls) or {}) do
+                    pcall(function()
+                        if not c:IsValid() or not c:IsVisible() then return end
+                        local l = c:K2_GetComponentLocation()
+                        if cls ~= "DirectionalLightComponent" and cls ~= "SkyLightComponent" and (l.X - me.X) ^ 2 + (l.Y - me.Y) ^ 2 > rad * rad then return end
+                        local col = c.LightColor
+                        local extra = ""
+                        pcall(function() extra = string.format(',"radius":%.1f', c.AttenuationRadius) end)
+                        pcall(function() extra = extra .. string.format(',"outer":%.2f,"inner":%.2f', c.OuterConeAngle, c.InnerConeAngle) end)
+                        pcall(function() extra = extra .. string.format(',"w":%.1f,"h":%.1f', c.SourceWidth, c.SourceHeight) end)
+                        f:write(string.format('{"kind":%s,"owner":%s,"intensity":%.3f,"color":[%d,%d,%d]%s,', q(cls),
+                            q(c:GetOwner():GetClass():GetFName():ToString()), c.Intensity, col.R, col.G, col.B, extra),
+                            xf(l, c:K2_GetComponentRotation(), c:K2_GetComponentScale()), "}\n")
+                    end)
+                end
+            end
+            local pc = Core.playerController()
+            local r = pc and pc:GetControlRotation() or { Pitch = 0, Yaw = 0, Roll = 0 }
+            f:write('{"kind":"Player",', xf(me, r, { X = 1, Y = 1, Z = 1 }), "}\n")
+            f:close()
+            log("scenedump: %d meshes, %d instances -> %s", n, ni, file)
+        end)
+        return true
+    end)
     log("dev screenshot commands on")
     return D
 end

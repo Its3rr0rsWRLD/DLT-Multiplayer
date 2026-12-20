@@ -1,14 +1,14 @@
 # Builds the release zips in C:\DLT-mod\release (DLT Loader layout):
-#   DLT-ModLoader-<ver>.zip   the one-time base: drag its contents into the game folder (Steam > Browse local files)
-#       Mods\DLT-ModManager.dll                       the Mod Manager (+ DLTHelper, + loader/UE4SS update files)
+#   DLT-ModManager-<ver>.zip   the one-time base: drag its contents into the game folder (Steam > Browse local files)
+#       Mods\DLT-ModManager.dltmod                    the Mod Manager (+ DLTHelper, + loader/UE4SS update files)
 #       DrugLordTycoon\Binaries\Win64\dwmapi.dll   the DLT Loader (UE4SS proxy that installs mods from Mods\)
 #       DrugLordTycoon\Binaries\Win64\ue4ss\...    UE4SS core
 #       README.txt, Install.bat (optional)
-#   DLT-Multiplayer-<ver>.zip  Mods\DLT-Multiplayer.dll + README.txt
-# Every mod is ONE dll in <game>\Mods. Updating a mod = replacing its dll.
-param([string]$Version = '1.0.0')
+#   DLT-Multiplayer-<ver>.zip  Mods\DLT-Multiplayer.dltmod + README.txt
+# Every mod is ONE .dltmod data file in <game>\Mods (1.0.0 used .dll packages: flagged by antivirus ML as droppers).
+param([string]$Version = '1.1.0-test.2', [string]$Rel = 'C:\DLT-mod\release')
 $ErrorActionPreference = 'Stop'
-$rel = 'C:\DLT-mod\release'
+$rel = $Rel; New-Item -ItemType Directory -Force $rel | Out-Null
 $u = 'C:\DLT-mod\tools\ue4ss'
 $stub = 'C:\DLT-mod\loader\dltmod_stub.dll'
 $loader = 'C:\DLT-mod\loader\dwmapi.dll'
@@ -21,6 +21,18 @@ Get-ChildItem $rel -Filter *.zip -ErrorAction SilentlyContinue | Remove-Item
 $mods = "$stage\modsrc"
 & C:\DLT-mod\tools\pack-mods.ps1 -Out $mods -Mods @('DLT_ModSettings', 'DLT_Multiplayer') -NoBundle | Out-Null
 
+# stamp -Version into both mods (the update check and the multiplayer version match read it).
+# "1.1.0" = release (GitHub release); "1.1.0-test.N" = test build (publish as a GitHub PRE-release, tag v1.1.0-test.N):
+# test builds also look at pre-releases for updates, release builds never do.
+if ($Version -notmatch '^\d+\.\d+\.\d+(-test\.\d+)?$') { throw "version must look like 1.1.0 or 1.1.0-test.2, got $Version" }
+foreach ($m in 'DLT_ModSettings', 'DLT_Multiplayer') {
+    $f = "$mods\$m\Scripts\main.lua"
+    $t = [IO.File]::ReadAllText($f)
+    $n = [regex]::Replace($t, '"\d+\.\d+\.\d+[^"]*" -- VERSION', ('"' + $Version + '" -- VERSION'))
+    if ($n -notmatch [regex]::Escape('"' + $Version + '" -- VERSION')) { throw "version stamp not found in $f" }
+    [IO.File]::WriteAllText($f, $n)
+}
+
 # Win64 base files (also carried inside DLT-ModManager.dll so a new Mod Manager can update them)
 $base = "$stage\win64"
 New-Item -ItemType Directory -Force "$base\ue4ss" | Out-Null
@@ -31,8 +43,8 @@ $ini = "$base\ue4ss\UE4SS-settings.ini"
 
 # the mod DLLs
 $out = "$stage\dlls"; New-Item -ItemType Directory -Force $out | Out-Null
-python C:\DLT-mod\tools\pack-dltmod.py $stub "$out\DLT-ModManager.dll" "$mods\DLT_ModSettings=DLT_ModSettings" 'C:\DLT-mod\src\Mods\DLTHelper=DLTHelper' "$base=__win64"
-python C:\DLT-mod\tools\pack-dltmod.py $stub "$out\DLT-Multiplayer.dll" "$mods\DLT_Multiplayer=DLT_Multiplayer"
+python C:\DLT-mod\tools\pack-dltmod.py - "$out\DLT-ModManager.dltmod" "$mods\DLT_ModSettings=DLT_ModSettings" 'C:\DLT-mod\src\Mods\DLTHelper=DLTHelper' "$base=__win64"
+python C:\DLT-mod\tools\pack-dltmod.py - "$out\DLT-Multiplayer.dltmod" "$mods\DLT_Multiplayer=DLT_Multiplayer"
 
 $install = @"
 HOW TO INSTALL
@@ -61,10 +73,10 @@ Start the game: a MODS button is now on the main menu.
 
 INSTALLING MODS
 ---------------
-Every mod is one .dll file. Put it in the Mods folder inside the game folder:
+Every mod is one .dltmod file. Put it in the Mods folder inside the game folder:
    Drug Lord Tycoon\Mods\
-To update a mod, replace its .dll. To remove a mod, delete its .dll.
-Updates to the loader itself come with new versions of DLT-ModManager.dll; the game tells you when to restart.
+To update a mod, replace its .dltmod file. To remove a mod, delete it.
+Updates to the loader itself come with new versions of DLT-ModManager.dltmod; the game tells you when to restart.
 
 FOUND A BUG?
 ------------
@@ -82,10 +94,10 @@ $mpReadme = @"
 DLT MULTIPLAYER  v$Version
 Online co-op for Drug Lord Tycoon. Shared money, your own inventory, the host's world loads for everyone.
 
-REQUIRED: install DLT Mod Loader first (one time). It comes with the DLT Mod Manager, which this mod needs.
+REQUIRED: install DLT Mod Manager first (one time). It comes with the DLT Mod Manager, which this mod needs.
 
 $install
-It puts DLT-Multiplayer.dll in the game's Mods folder. That's all this mod is.
+It puts DLT-Multiplayer.dltmod in the game's Mods folder. That's all this mod is.
 
 HOW TO PLAY
 -----------
@@ -98,7 +110,7 @@ HOW TO PLAY
 
 UPDATE / REMOVE
 ---------------
-Replace or delete Drug Lord Tycoon\Mods\DLT-Multiplayer.dll.
+Replace or delete Drug Lord Tycoon\Mods\DLT-Multiplayer.dltmod.
 
 FOUND A BUG?
 ------------
@@ -138,10 +150,10 @@ function Zip($name, [scriptblock]$fill) {
     "{0}  {1:N1} MB" -f $zip, ((Get-Item $zip).Length / 1MB)
 }
 
-Zip 'DLT-ModLoader' {
+Zip 'DLT-ModManager' {
     param($r)
     New-Item -ItemType Directory -Force "$r\Mods" | Out-Null
-    Copy-Item "$out\DLT-ModManager.dll" "$r\Mods"
+    Copy-Item "$out\DLT-ModManager.dltmod" "$r\Mods"
     $w = "$r\DrugLordTycoon\Binaries\Win64"
     New-Item -ItemType Directory -Force $w | Out-Null
     Copy-Item "$base\*" $w -Recurse
@@ -151,7 +163,7 @@ Zip 'DLT-ModLoader' {
 Zip 'DLT-Multiplayer' {
     param($r)
     New-Item -ItemType Directory -Force "$r\Mods" | Out-Null
-    Copy-Item "$out\DLT-Multiplayer.dll" "$r\Mods"
+    Copy-Item "$out\DLT-Multiplayer.dltmod" "$r\Mods"
     Set-Content "$r\READ ME.txt" $mpReadme -Encoding UTF8
     Set-Content "$r\Install.bat" $installBat -Encoding ASCII
 }
