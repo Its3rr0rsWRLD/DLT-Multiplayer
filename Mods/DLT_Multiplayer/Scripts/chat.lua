@@ -44,10 +44,17 @@ local function drawFeed()
         pcall(function() line:SetPadding({ Left = 10, Top = 4, Right = 12, Bottom = 4 }) end)
         local row = UI.new(UI.C.HBox, tree)
         line:SetContent(row)
-        local name = UI.text(tree, m.who .. ": ", 18, m.mine and { R = 0.55, G = 0.85, B = 0.35, A = 1 } or { R = 0.95, G = 0.78, B = 0.25, A = 1 })
-        local body = UI.text(tree, m.text, 18, UI.COLOR.white)
-        pcall(function() name:SetShadowOffset({ X = 1, Y = 1 }); body:SetShadowOffset({ X = 1, Y = 1 }) end)
-        UI.add(row, name); UI.add(row, body)
+        if m.who == nil then
+            -- system line (joined / left): the text alone, softer than a player's message
+            local body = UI.text(tree, m.text, 18, { R = 0.72, G = 0.74, B = 0.78, A = 1 })
+            pcall(function() body:SetShadowOffset({ X = 1, Y = 1 }) end)
+            UI.add(row, body)
+        else
+            local name = UI.text(tree, m.who .. ": ", 18, m.mine and { R = 0.55, G = 0.85, B = 0.35, A = 1 } or { R = 0.95, G = 0.78, B = 0.25, A = 1 })
+            local body = UI.text(tree, m.text, 18, UI.COLOR.white)
+            pcall(function() name:SetShadowOffset({ X = 1, Y = 1 }); body:SetShadowOffset({ X = 1, Y = 1 }) end)
+            UI.add(row, name); UI.add(row, body)
+        end
         local s = UI.add(col, line)
         UI.pad(s, 0, 2, 0, 2)
     end
@@ -148,9 +155,17 @@ local function onChat(from, m)
     add(who, text, false)
 end
 
+-- a system line in the chat feed ("Owen joined the game", "Owen left the game")
+function Chat.system(text) log("system line: %s", tostring(text)); add(nil, text, false) end
+
 function Chat.init(mp)
     MP = mp
     MP.on("chat", onChat)
+    MP.chatSystem = Chat.system
+    -- host -> the other players: someone finished joining (the host shows its own line in main.lua)
+    MP.on("pjoin", function(from, m)
+        if from == MP.hostId and type(m.n) == "string" and m.n ~= "" then Chat.system(m.n .. " joined the game") end
+    end)
     -- test pairs only: dlt_mp_dev_chat <text> sends a chat line as if typed (screenshots, tests)
     if MP.dev then
         RegisterConsoleCommandGlobalHandler("dlt_mp_dev_chat", function(_, p)

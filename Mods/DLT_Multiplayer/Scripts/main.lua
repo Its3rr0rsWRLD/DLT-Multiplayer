@@ -7,6 +7,37 @@
 --  * Everyone sends their position; remote players appear as puppets.
 --  * Other modules (world.lua, stations.lua, ...) plug in through MP.on / MP.send / MP.broadcast.
 local Core = require("DLT.core")
+
+-- StaticFindObject, cached for this mod's Lua state (every module here calls the global). UE4SS falls back to a
+-- scan over EVERY object in the game when its fast lookup misses; the mod's timers repeated such lookups (classes
+-- and widgets that are not loaded), which cost frame time that grew with the object count and crashed Brady's game:
+-- the scan met an object being deleted (EXCEPTION_ACCESS_VIOLATION reading 0xffffffffffffffff in
+-- UObject::GetOutermost <- FindObject <- StaticFindObject <- a Lua timer, test.9, 2026-12-20 18:11).
+-- Found objects are reused while valid; a miss is remembered for 10 s. Only plain one-string calls are cached.
+do
+    local raw = StaticFindObject
+    local hit, miss = {}, {}
+    local function isValid(o) local ok, v = pcall(function() return o:IsValid() end); return ok and v end
+    StaticFindObject = function(path, ...)
+        if type(path) ~= "string" or select("#", ...) > 0 then return raw(path, ...) end
+        local o = hit[path]
+        if o ~= nil then
+            if isValid(o) then return o end
+            hit[path] = nil
+        end
+        local t = miss[path]
+        if t and os.clock() - t < 10 then return nil end
+        o = raw(path)
+        if o ~= nil and isValid(o) then hit[path] = o; miss[path] = nil; return o end
+        miss[path] = os.clock()
+        return nil
+    end
+    -- "find, else load, then find again" must see the loaded object: a load forgets the misses
+    if type(LoadAsset) == "function" then
+        local rawLoad = LoadAsset
+        LoadAsset = function(...) miss = {}; return rawLoad(...) end
+    end
+end
 local Settings = require("DLT.settings")
 local UI = require("DLT.ui")
 local json = Core.json
@@ -752,6 +783,13 @@ function handlers.ready(from)
     MP.peers[from].ready = true
     MP.unlockHash = nil -- resend unlocks to everyone (cheap; covers anything bought while they loaded)
     event("%s is in the game", MP.peers[from].name)
+    -- "<name> joined the game" in everyone's chat, once the player has loaded in (not at the first hello)
+    if not MP.peers[from].announced then
+        MP.peers[from].announced = true
+        local who = MP.peers[from].name or "A player"
+        if MP.chatSystem then pcall(MP.chatSystem, who .. " joined the game") end
+        broadcast({ t = "pjoin", n = who }, true, from)
+    end
     pcall(function() local gm = Core.gameManager(); if gm and MP.hotbarCount then log("host hotbar: %d items (unchanged by joins)", MP.hotbarCount(gm)) end end)
     modCall("onJoinerReady", from)
 end
@@ -1032,9 +1070,12 @@ local function dropPeer(peer, why)
     MP.peers[peer] = nil
     pcall(Puppets.remove, peer)
     peerGone(peer)
-    local text = why == "lost" and (name .. " lost connection") or why == "kicked" and (name .. " was removed from the session") or (name .. " left")
+    local text = why == "lost" and (name .. " lost connection") or why == "kicked" and (name .. " was removed from the session") or (name .. " left the game")
     event("%s", text)
-    if MP.inWorld or MP.role == "host" then toast(text) end
+    if MP.inWorld or MP.role == "host" then
+        toast(text)
+        if MP.chatSystem then pcall(MP.chatSystem, text) end -- and in the chat feed, like the join line
+    end
     -- the host tells everyone else (joiners only see each other through it)
     if MP.role == "host" then broadcast({ t = "left", id = peer, name = name, why = why }) end
 end
@@ -1778,7 +1819,8 @@ local function clearHotbar(gm, onlyKnown, why)
         local nm = ""
         pcall(function() nm = obj:GetFName():ToString() end)
         local restored = MP.restoredItems and MP.restoredItems[obj:GetAddress()]
-        if not restored and (not onlyKnown or MP.hostItemNames[nm]) then
+        local picked = MP.pickedUp and MP.pickedUp[obj:GetAddress()]
+        if not restored and not picked and (not onlyKnown or MP.hostItemNames[nm]) then
             MP.hostItemNames[nm] = true
             local ok = pcall(function() gm:DeleteItemFromHotbar(obj, {}) end)
             if ok then removed = removed + 1 end
@@ -1804,15 +1846,24 @@ MP.clearHotbar = clearHotbar
 
 -- The game fills the hotbar from the save a little after the GameManager appears, and again after every
 -- level change, so the joiner's hotbar is checked several times after each load.
+-- On the first join every pass used to remove EVERYTHING in the hotbar, so what the joiner harvested or picked up in
+-- those 10 s was deleted as "host items" (Brady as joiner: 26 plants gone at +10 s, test.9 2026-12-20 18:13). Now
+-- once a pass has found the host's items, the later passes only remove items with those names (the save re-creates
+-- them under the same names); items the player picked up are never removed (MP.pickedUp, world.lua).
 local function scheduleHotbarClear(firstJoin)
     local gen = UI.gen
+    local found = false
     for _, ms in ipairs({ 0, 2000, 5000, 10000 }) do
         ExecuteWithDelay(ms + 1, function()
             ExecuteInGameThread(function()
                 if gen ~= UI.gen or MP.role ~= "client" or not MP.inWorld or MP.loading then return end
                 local gm = Core.gameManager()
                 if not gm then return end
-                pcall(clearHotbar, gm, not firstJoin, (firstJoin and "join" or "level") .. " +" .. ms .. "ms")
+                -- the save fills the hotbar right at the start (Brady's log: 1 host item at +0 ms), so after 2 s only
+                -- known host names go, even when the host's hotbar was empty
+                local onlyKnown = (not firstJoin) or found or ms > 2000
+                local ok, n = pcall(clearHotbar, gm, onlyKnown, (firstJoin and "join" or "level") .. " +" .. ms .. "ms")
+                if ok and (tonumber(n) or 0) > 0 then found = true end
             end)
         end)
     end

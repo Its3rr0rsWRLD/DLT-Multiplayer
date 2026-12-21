@@ -47,10 +47,14 @@ local EXCLUDE = {
         -- holds each property's runtime preview picture (a per-machine transient texture): its text changes all
         -- the time on the host, so it was re-sent and re-written over and over
         CustomRealEstateInfo = true },
+    -- the bank app's whole transaction history: it only grows, and rewriting it took 14-17 ms more each time on
+    -- Brady's game as a joiner (frame drops that ramped up, test.9 2026-12-20 18:11); money itself is synced
+    ["ph.bank"] = { TransactionLog = true },
 }
 -- synced, but not compared by the checker: each game makes its own runtime preview picture for a property
 -- (/Engine/Transient texture), so the text can never match; the property names inside still sync
-local CHECK_IGNORE = { gm = { CustomRealEstateInfo = true } }
+-- CompletedObjectiveEntries is a map: the engine's text of it can list the same entries in a different order
+local CHECK_IGNORE = { gm = { CustomRealEstateInfo = true, CompletedObjectiveEntries = true } }
 local function excluded(k, name)
     if name:find("^WeatherTimeLine") then return true end
     local e = EXCLUDE[k]; return e ~= nil and e[name] == true

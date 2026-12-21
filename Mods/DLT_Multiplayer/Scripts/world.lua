@@ -2332,6 +2332,8 @@ local function diff(safety)
             else
                 unbind(id)
                 log("item %s taken (%s)", id, alive and (isHeld(e.a) and "now carried" or "moved off") or "gone")
+                -- main.lua's join pass ("remove the host's items from my hotbar") must never take this one
+                if alive and e.addr then MP.pickedUp = MP.pickedUp or {}; MP.pickedUp[e.addr] = true end
                 Act.run("take", { id = id }, alive and e.a or nil)
             end
         end
