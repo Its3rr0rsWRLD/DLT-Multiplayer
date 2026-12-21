@@ -68,59 +68,113 @@ MANUAL INSTALL
 "@
 
 $loaderReadme = @"
-DLT MOD LOADER + MOD MANAGER  v$Version
-Mod support for Drug Lord Tycoon. Install this once; after that every mod is a single file.
+DLT MOD MANAGER  v$Version
+You need this first. It lets Drug Lord Tycoon run mods (like DLT Multiplayer).
 
-$install
+=====================================
+ HOW TO INSTALL (takes 1 minute)
+=====================================
 
-Start the game: a MODS button is now on the main menu.
+STEP 1.  Close the game.
 
-INSTALLING MODS
----------------
-Every mod is one .dltmod file. Put it in the Mods folder inside the game folder:
-   Drug Lord Tycoon\Mods\
-To update a mod, replace its .dltmod file. To remove a mod, delete it.
-Updates to the loader itself come with new versions of DLT-ModManager.dltmod; the game tells you when to restart.
+STEP 2.  Open Steam. Go to your Library.
+         RIGHT-CLICK "Drug Lord Tycoon".
+         Click "Manage", then click "Browse local files".
+         A folder opens. This is your game folder. Leave it open.
 
-FOUND A BUG?
-------------
-MODS > Report a bug. Describe what happened and press Send report. Your mod log is sent with it.
+STEP 3.  Open this zip. You will see 2 folders:
+             Mods
+             DrugLordTycoon
+         Select BOTH folders.
+         DRAG them into the game folder from Step 2.
 
-UNINSTALL
----------
-Delete the Mods folder, and in DrugLordTycoon\Binaries\Win64 delete dwmapi.dll and the ue4ss folder.
-Your saves are never touched.
+STEP 4.  If Windows asks, click "Replace the files in the destination".
+
+DONE! Start the game. You will see a MODS button on the main menu.
+
+Next: install DLT Multiplayer (it's a separate download).
+
+=====================================
+ UPDATING
+=====================================
+The game tells you when there is an update.
+Click "Update now". It does everything for you.
+
+=====================================
+ SOMETHING BROKE?
+=====================================
+In the game, click MODS, then "Report a bug".
+Type what happened and click "Send report".
+
+=====================================
+ UNINSTALL
+=====================================
+In your game folder, delete the "Mods" folder.
+Then open DrugLordTycoon > Binaries > Win64 and delete
+"dwmapi.dll" and the "ue4ss" folder.
+Your saves are safe. They are never deleted.
 "@
 
 $mpReadme = @"
 DLT MULTIPLAYER  v$Version
-Online co-op for Drug Lord Tycoon. Shared money, your own inventory, the host's world loads for everyone.
+Play Drug Lord Tycoon with your friends!
 
-REQUIRED: install DLT Mod Manager first (one time). This mod runs on it.
+!! You need DLT Mod Manager installed FIRST. !!
+   (Get it from the same place you got this.)
 
-HOW TO INSTALL
---------------
-Close Drug Lord Tycoon, then put Mods\DLT-Multiplayer.dltmod from this zip into the game's Mods folder
-(Steam > right-click Drug Lord Tycoon > Manage > Browse local files > Mods). That's all this mod is.
+=====================================
+ HOW TO INSTALL (takes 1 minute)
+=====================================
 
-HOW TO PLAY
------------
-- Host: load your save, press F7 (or MULTIPLAYER on the main menu), click Host, and send your friend the 6-letter code.
-- Join: press F7, type the code, click Join. You'll load into the host's world.
-- Press Enter to chat.
-- Everyone needs the same version of DLT Multiplayer.
-- The first time you load each save, you're offered a backup (it shows in your save list as "<name>-backup").
-  A safety copy is also kept in the game folder under Save Backups.
+STEP 1.  Close the game.
 
-UPDATE / REMOVE
----------------
-Replace or delete Drug Lord Tycoon\Mods\DLT-Multiplayer.dltmod.
+STEP 2.  Open Steam. Go to your Library.
+         RIGHT-CLICK "Drug Lord Tycoon".
+         Click "Manage", then click "Browse local files".
+         A folder opens. This is your game folder.
 
-FOUND A BUG?
-------------
-MODS > Report a bug.
+STEP 3.  Open this zip. You will see a folder called "Mods".
+         DRAG the "Mods" folder into the game folder from Step 2.
 
-$manual
+STEP 4.  If Windows asks, click "Replace the files in the destination".
+
+DONE! Start the game.
+
+=====================================
+ HOW TO PLAY WITH A FRIEND
+=====================================
+Your friend needs this mod too (the same version as you).
+
+TO HOST (your world):
+  1. Load your save.
+  2. Press F7.
+  3. Click "Host".
+  4. Send your friend the 6-letter code.
+
+TO JOIN (your friend's world):
+  1. Press F7 (or click MULTIPLAYER on the main menu).
+  2. Type the code your friend sent you.
+  3. Click "Join".
+
+Press ENTER to chat.
+
+=====================================
+ YOUR SAVES
+=====================================
+The first time you load a save, the game asks to make a backup.
+Click "Back up". The backup shows up in your save list as "<name>-backup".
+
+=====================================
+ UPDATING
+=====================================
+The game tells you when there is an update.
+Click "Update now". It does everything for you.
+
+=====================================
+ SOMETHING BROKE?
+=====================================
+In the game, click MODS, then "Report a bug".
+Type what happened and click "Send report".
 "@
 
 $installBat = @'
