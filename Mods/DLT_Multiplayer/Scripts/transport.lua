@@ -76,7 +76,11 @@ function T.steam()
     self.me = T.peerOf(self.user:GetSteamID())
     self.partial = {} -- reassembly of split messages
     self.sentTo, self.heardFrom, self.accepted = {}, {}, {}
-    log("steam transport ready, me=%s", tostring(self.me))
+    -- opt-in until tested on two PCs: DLT_Data/fastp2p.txt moves packets through DLTHelper as whole strings instead of
+    -- SteamCore's byte-per-table-entry path (same bytes on the wire; the other player needs nothing)
+    self.fast = type(DLTH_P2PRead) == "function" and type(DLTH_P2PSend) == "function"
+        and Core.readFile(Core.DATA .. "fastp2p.txt") ~= nil
+    log("steam transport ready, me=%s%s", tostring(self.me), self.fast and " (fast P2P path: DLTHelper)" or "")
     return self
 end
 
@@ -92,6 +96,10 @@ end
 
 local function sendRaw(self, peer, data, reliable)
     local ok, sent = pcall(function()
+        if self.fast then
+            -- DLTHelper moves the whole string (same bytes, channel and send type as SteamCore's path)
+            return DLTH_P2PSend(tostring(peer), data, reliable and 2 or 1, reliable and CH_RELIABLE or CH_FAST)
+        end
         return self.net:SendP2PPacket(T.sid(peer), toBytes(data), reliable and 2 or 1, reliable and CH_RELIABLE or CH_FAST)
     end)
     if not ok or not sent then
@@ -152,13 +160,20 @@ function Steam:poll()
     end
     for _, ch in ipairs({ CH_RELIABLE, CH_FAST }) do
         for _ = 1, 512 do -- everything that is waiting, every tick
-            local sz = {}
-            local ok, avail = pcall(function() return self.net:IsP2PPacketAvailable(sz, ch) end)
-            if not ok or not avail or (sz.MessageSize or 0) <= 0 then break end
-            local data, from = {}, {}
-            local okR, r = pcall(function() return self.net:ReadP2PPacket(data, from, sz.MessageSize, ch) end)
-            if not okR or not r then break end
-            local msg, peer = fromByteParams(data), T.peerOf(from)
+            local msg, peer
+            if self.fast then
+                local okF, p, d = pcall(DLTH_P2PRead, ch)
+                if not okF or not p or not d then break end
+                peer, msg = p, d
+            else
+                local sz = {}
+                local ok, avail = pcall(function() return self.net:IsP2PPacketAvailable(sz, ch) end)
+                if not ok or not avail or (sz.MessageSize or 0) <= 0 then break end
+                local data, from = {}, {}
+                local okR, r = pcall(function() return self.net:ReadP2PPacket(data, from, sz.MessageSize, ch) end)
+                if not okR or not r then break end
+                msg, peer = fromByteParams(data), T.peerOf(from)
+            end
             if peer and not self.heardFrom[peer] then self.heardFrom[peer] = true; log("steam: first packet received from %s", peer) end
             local id, i, n, part = msg:match("^~(%d+):(%d+)/(%d+)|(.*)$")
             if id then

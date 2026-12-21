@@ -193,8 +193,11 @@ local function hostTick()
     -- 3. fingerprints for the checker: one object every 5 s, in turn (from what was already hashed: no export)
     if now() - hostCheckAt >= 5 then
         hostCheckAt = now()
-        checkIdx = checkIdx % #TARGETS + 1
-        local tg = TARGETS[checkIdx]
+        -- every other fingerprint is the GameManager's (most shared data lives there): it is compared every 10 s,
+        -- the phone apps in turn in between
+        checkIdx = checkIdx + 1
+        local tg = TARGETS[1]
+        if checkIdx % 2 == 0 then tg = TARGETS[2 + (checkIdx // 2) % (#TARGETS - 1)] end
         local last = hostLast[tg.k]
         if last then
             local names = {}
@@ -257,6 +260,7 @@ end
 
 ----------------------------------------------------------------- 3. joiner: compare fingerprints
 local diffLogged = {}
+local needAt = {}        -- joiner: [k] = when it last asked the host to resend fields that differ
 local function onHashes(from, m)
     if not isJoiner() or from ~= MP.hostId or type(m.k) ~= "string" or MP.loading or not MP.inWorld then return end
     if pending[m.k] and next(pending[m.k]) then return end -- not written yet
@@ -279,6 +283,14 @@ local function onHashes(from, m)
         if not diffLogged[sig] then
             diffLogged[sig] = true
             log("OUT OF SYNC %s: %s", m.k, table.concat(diff, ", "))
+        end
+        -- self-heal: the host only sends a field when ITS copy changes, so a change made here (my own sales go into
+        -- DrugLog...) stayed different for good (Brady's log: Dealers, DrugLog, PassiveDrugs, test.11 2026-12-20).
+        -- Ask the host for exactly these fields; at most once per object every 5 s.
+        if now() - (needAt[m.k] or -100) >= 5 then
+            needAt[m.k] = now()
+            AS.heals = (AS.heals or 0) + 1
+            MP.send(MP.hostId, { t = "as_need", k = m.k, n = diff }, true)
         end
     end
 end
@@ -309,6 +321,14 @@ local function registerCommands()
             if isHost() then hostResend("console") elseif isJoiner() then MP.send(MP.hostId, { t = "as_full" }, true) end
         elseif cmd == "show" and p[2] and p[3] then
             log("show %s.%s = %s", p[2], p[3], showField(p[2], p[3]))
+        elseif cmd == "poke" and MP.dev and p[2] and p[3] then
+            -- test pairs only: write a field on THIS machine's GameManager (e.g. "dlt_as poke DrugLog ()" empties it),
+            -- to check that the checker finds the drift and the host heals it
+            local g = gm()
+            if g then
+                local w, f = DLTH_ImportMany(addr(g), p[2] .. SEP .. p[3], true)
+                log("poke %s = %s: written %s, refused '%s'", p[2], p[3], tostring(w), tostring(f))
+            end
         elseif cmd == "fast" and isHost() then
             -- test only: run the host's clock fast (TimeSpeed 0.03 = about a game day a minute) so dealers, bills
             -- and orders actually change; "dlt_as fast off" puts the old speed back
@@ -341,6 +361,24 @@ function AS.init(mp, settings)
     MP.on("as", onState)
     MP.on("as_h", onHashes)
     MP.on("as_full", function(from) if isHost() then hostResend("joiner asked after a load") end end)
+    -- a joiner's checker found fields that differ from mine: send it exactly those, as they are now
+    MP.on("as_need", function(from, m)
+        if not isHost() or type(m.k) ~= "string" or type(m.n) ~= "table" then return end
+        local tg
+        for _, x in ipairs(TARGETS) do if x.k == m.k then tg = x end end
+        local o = tg and tg.get()
+        if not o then return end
+        local names = {}
+        for _, n in ipairs(m.n) do if type(n) == "string" and not excluded(m.k, n) then names[#names + 1] = n end end
+        if #names == 0 then return end
+        local txt = parse(snapshotNames(o, tg.own and "text:own" or "text", names))
+        local have = {}
+        for _, n in ipairs(names) do if txt[n] then have[#have + 1] = n end end
+        if #have == 0 then return end
+        MP.send(from, { t = "as", k = m.k, p = pack(txt, have) }, true)
+        AS.healed = (AS.healed or 0) + 1
+        if AS.healed <= 20 then log("host: resent %s %s to a joiner (its checker saw them differ)", m.k, table.concat(have, ", ")) end
+    end)
     registerCommands()
     LoopInGameThreadWithDelay(500, function()
         if not MP.role or MP.loading then return end

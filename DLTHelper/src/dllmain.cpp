@@ -299,6 +299,17 @@ namespace
         return 1;
     }
 
+    // Lua: DLTH_Now() -> milliseconds (wall clock, QueryPerformanceCounter, sub-millisecond). Lua's os.clock (the C
+    // runtime's clock(), elapsed time on Windows) only counts whole milliseconds.
+    int lua_now(const LuaMadeSimple::Lua& lua)
+    {
+        static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        lua.set_number(static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart));
+        return 1;
+    }
+
     int lua_version(const LuaMadeSimple::Lua& lua)
     {
         lua.set_integer(DLTH_VERSION);
@@ -480,6 +491,72 @@ namespace
         reg(&g_rich_cb, 337);
         g_steam_state = 1;
         Output::send<LogLevel::Verbose>(STR("[DLTHelper] Steam join callbacks registered\n"));
+    }
+
+    // ---------------------------------------------------------------- Steam P2P straight from C++ (v7, opt-in)
+    // SteamCore hands a packet to Lua as one table entry per byte (and takes one the same way), so a 60 KB sync
+    // packet costs 60,000 UE4SS calls on the game thread. These call ISteamNetworking (legacy P2P, the same channels
+    // and send types SteamCore uses) through steam_api64.dll's flat API and move whole strings. The bytes on the
+    // wire are identical, so a player on this path and one on SteamCore's still talk normally.
+    using GetNetFn = void*(__cdecl*)();
+    using AvailFn = bool(__cdecl*)(void*, uint32_t*, int);
+    using ReadFn = bool(__cdecl*)(void*, void*, uint32_t, uint32_t*, uint64_t*, int);
+    using SendFn = bool(__cdecl*)(void*, uint64_t, const void*, uint32_t, int, int);
+    struct P2PApi { GetNetFn get = nullptr; AvailFn avail = nullptr; ReadFn read = nullptr; SendFn send = nullptr; int state = 0; } g_p2p;
+
+    void* p2p_net()
+    {
+        if (g_p2p.state == 0)
+        {
+            HMODULE s = GetModuleHandleW(L"steam_api64.dll");
+            if (s)
+            {
+                g_p2p.get = reinterpret_cast<GetNetFn>(GetProcAddress(s, "SteamAPI_SteamNetworking_v006"));
+                g_p2p.avail = reinterpret_cast<AvailFn>(GetProcAddress(s, "SteamAPI_ISteamNetworking_IsP2PPacketAvailable"));
+                g_p2p.read = reinterpret_cast<ReadFn>(GetProcAddress(s, "SteamAPI_ISteamNetworking_ReadP2PPacket"));
+                g_p2p.send = reinterpret_cast<SendFn>(GetProcAddress(s, "SteamAPI_ISteamNetworking_SendP2PPacket"));
+            }
+            g_p2p.state = (g_p2p.get && g_p2p.avail && g_p2p.read && g_p2p.send) ? 1 : -1;
+        }
+        if (g_p2p.state != 1) return nullptr;
+        return g_p2p.get(); // the interface pointer (null until Steam is initialised)
+    }
+
+    // Lua: DLTH_P2PRead(channel) -> peer (SteamID64 string), data | nil (nothing waiting)
+    int lua_p2p_read(const LuaMadeSimple::Lua& lua)
+    {
+        if (!lua.is_integer()) { lua.set_nil(); return 1; }
+        const int ch = static_cast<int>(lua.get_integer());
+        void* net = p2p_net();
+        uint32_t size = 0;
+        if (!net || !g_p2p.avail(net, &size, ch) || size == 0) { lua.set_nil(); return 1; }
+        std::string buf(size, '\0');
+        uint32_t got = 0;
+        uint64_t from = 0;
+        if (!g_p2p.read(net, buf.data(), size, &got, &from, ch)) { lua.set_nil(); return 1; }
+        buf.resize(got);
+        lua.set_string(std::to_string(from));
+        lua.set_string(buf);
+        return 2;
+    }
+
+    // Lua: DLTH_P2PSend(peer, data, sendType, channel) -> bool   (sendType: 2 reliable, 1 unreliable no-delay)
+    int lua_p2p_send(const LuaMadeSimple::Lua& lua)
+    {
+        if (lua.get_stack_size() < 4 || !lua.is_string()) { lua.set_bool(false); return 1; }
+        const std::string peer(lua.get_string());
+        if (!lua.is_string()) { lua.set_bool(false); return 1; }
+        const std::string data(lua.get_string());
+        if (!lua.is_integer()) { lua.set_bool(false); return 1; }
+        const int type = static_cast<int>(lua.get_integer());
+        if (!lua.is_integer()) { lua.set_bool(false); return 1; }
+        const int ch = static_cast<int>(lua.get_integer());
+        void* net = p2p_net();
+        uint64_t id = 0;
+        try { id = std::stoull(peer); } catch (...) { id = 0; }
+        if (!net || id == 0) { lua.set_bool(false); return 1; }
+        lua.set_bool(g_p2p.send(net, id, data.data(), static_cast<uint32_t>(data.size()), type, ch));
+        return 1;
     }
 
     // Lua: DLTH_SteamJoin() -> lobbyId string | nil (each request is returned once)
@@ -756,6 +833,9 @@ namespace
         lua->register_function("DLTH_Report", lua_report);
         lua->register_function("DLTH_ReportStatus", lua_report_status);
         lua->register_function("DLTH_Version", lua_version);
+        lua->register_function("DLTH_Now", lua_now);
+        lua->register_function("DLTH_P2PRead", lua_p2p_read);
+        lua->register_function("DLTH_P2PSend", lua_p2p_send);
         lua->register_function("DLTH_Snapshot", lua_snapshot);
         lua->register_function("DLTH_ImportMany", lua_import_many);
         lua->register_function("DLTH_Block", lua_block);

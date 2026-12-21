@@ -46,11 +46,15 @@ $out = "$stage\dlls"; New-Item -ItemType Directory -Force $out | Out-Null
 python C:\DLT-mod\tools\pack-dltmod.py - "$out\DLT-ModManager.dltmod" "$mods\DLT_ModSettings=DLT_ModSettings" 'C:\DLT-mod\src\Mods\DLTHelper=DLTHelper' "$base=__win64"
 python C:\DLT-mod\tools\pack-dltmod.py - "$out\DLT-Multiplayer.dltmod" "$mods\DLT_Multiplayer=DLT_Multiplayer"
 
+# no Install.bat in either zip (user 2026-12-20): installing is dragging the zip's contents into the game folder
 $install = @"
 HOW TO INSTALL
 --------------
-Close Drug Lord Tycoon, then double-click Install.bat.
-(Prefer to do it by hand? See MANUAL INSTALL below.)
+1. Close Drug Lord Tycoon.
+2. In Steam, right-click Drug Lord Tycoon > Manage > Browse local files.
+   A folder named "Drug Lord Tycoon" opens.
+3. Drag everything from this zip (the "Mods" and "DrugLordTycoon" folders) into that folder.
+   If Windows asks, choose "Replace the files in the destination".
 "@
 
 $manual = @"
@@ -82,8 +86,6 @@ FOUND A BUG?
 ------------
 MODS > Report a bug. Describe what happened and press Send report. Your mod log is sent with it.
 
-$manual
-
 UNINSTALL
 ---------
 Delete the Mods folder, and in DrugLordTycoon\Binaries\Win64 delete dwmapi.dll and the ue4ss folder.
@@ -94,7 +96,7 @@ $mpReadme = @"
 DLT MULTIPLAYER  v$Version
 Online co-op for Drug Lord Tycoon. Shared money, your own inventory, the host's world loads for everyone.
 
-REQUIRED: install DLT Mod Manager first (one time). It comes with the DLT Mod Manager, which this mod needs.
+REQUIRED: install DLT Mod Manager first (one time). This mod runs on it.
 
 HOW TO INSTALL
 --------------
@@ -160,7 +162,6 @@ Zip 'DLT-ModManager' {
     New-Item -ItemType Directory -Force $w | Out-Null
     Copy-Item "$base\*" $w -Recurse
     Set-Content "$r\READ ME.txt" $loaderReadme -Encoding UTF8
-    Set-Content "$r\Install.bat" $installBat -Encoding ASCII
 }
 Zip 'DLT-Multiplayer' {
     param($r)

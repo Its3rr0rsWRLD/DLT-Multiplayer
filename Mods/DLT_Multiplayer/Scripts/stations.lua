@@ -593,7 +593,8 @@ end
 -- as text; a rack's bud count is compared instead. A difference is logged only when it is seen twice in a row
 -- (an update can be on its way). Console: dlt_mp_st sync
 local CHECK_SKIP = { GrowthProgress = true, GrowthStep = true, WaterAmount = true, LightAmount = true, ProgressAmount = true,
-    UpkeepUsage = true, weeds = true, StationInfo = true }
+    UpkeepUsage = true, weeds = true, ["Drying weeds"] = true, StationInfo = true } -- the rack's field is "Drying weeds"
+    -- (each bud's drying time counts up on both games; its bud COUNT is compared instead)
 local function fieldHashes(actor)
     local out = {}
     if type(DLTH_Snapshot) ~= "function" then return out end

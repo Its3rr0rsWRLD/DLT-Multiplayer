@@ -39,7 +39,8 @@ local MP, S
 
 ----------------------------------------------------------------- tunables
 local SCAN_MS = 300          -- level tick
-local SAFETY_EVERY = 2       -- ticks between safety-net diffs (~0.6 s)
+local SAFETY_EVERY = 5       -- ticks between safety-net diffs (~1.5 s; was 0.6 s: each is two walks over every object
+                             -- in the game, 5-13 ms - hooks catch takes/drops/moves at once, this only backs them up)
 local FAST_MS = 33           -- event processing (hook kicks, watches, request timeouts)
 local READY_TICKS = 4        -- ticks to wait after a level appears (and EMS must be done loading: savingOrLoading)
 local K = { FRESH_S = 0.4, REST_V = 3, REST_MAX_S = 8, CORRECT_CM = 3 } -- explained below
@@ -1960,8 +1961,21 @@ local function applyTrash(id)
 end
 World.applyTrash = applyTrash
 -- local cleanups: a trash actor that turned Removed? since the level was ready (baseline taken then)
+-- The trash pieces of a level are found once and reused: FindAllOf every 0.6 s cost ~6 ms per call (it walks every
+-- object in the game: the same kind of scan that crashed Brady's game, 2026-12-20). Rescanned every 10 s.
+local trashCache = { list = nil, at = -100, lvl = nil }
+local function cachedTrash()
+    if trashCache.list and trashCache.lvl == W.lvl and now() - trashCache.at < 10 then
+        local keep = {}
+        for _, a in ipairs(trashCache.list) do if valid(a) then keep[#keep + 1] = a end end
+        trashCache.list = keep
+        return keep
+    end
+    trashCache.list, trashCache.at, trashCache.lvl = scanTrash(), now(), W.lvl
+    return trashCache.list
+end
 local function checkTrash()
-    local list = scanTrash()
+    local list = cachedTrash()
     if not W.trashBase then
         W.trashBase = true
         for _, a in ipairs(list) do local id = trashId(a); W.trashA[id] = a; if trashRemoved(a) then W.trash[id] = W.trash[id] or "save" end end
@@ -2932,22 +2946,40 @@ local function tick()
         return
     end
     if not inSession() or not W.synced then return end
-    if not hooksDone and W.ticks % 2 == 1 then ensureHooks() end
-    if W.ticks % SAFETY_EVERY == 0 then diff(true) end
-    if W.ticks % 50 == 0 and next(W.parked) then pcall(X.destroyParked, "expire") end
+    -- per-part timing for the profiler (main.lua): a world tick over 5 ms logs which parts took the time
+    local clk = (type(DLTH_Now) == "function") and DLTH_Now or function() return os.clock() * 1000 end
+    local t0, parts = clk(), {}
+    local function part(name, a) local b = clk(); if b - a >= 0.5 then parts[#parts + 1] = string.format("%s %.1f", name, b - a) end; return b end
+    local ta = t0
+    if not hooksDone and W.ticks % 2 == 1 then ensureHooks(); ta = part("hooks", ta) end
+    if W.ticks % SAFETY_EVERY == 0 then diff(true); ta = part("full diff", ta) end
+    if W.ticks % 50 == 0 and next(W.parked) then pcall(X.destroyParked, "expire"); ta = part("parked", ta) end
     if not W.digAt or now() - W.digAt >= W.DIG_EVERY then
         W.digAt = now()
         local okD, errD = pcall(X.sendDigest)
         if not okD then log("digest error: %s", tostring(errD)) end
+        ta = part("digest", ta)
         local okF, errF = pcall(X.fixAllSections, "periodic") -- every player: no stale/ghost shelf entries
         if not okF then log("shelf list check error: %s", tostring(errF)) end
+        ta = part("shelf check", ta)
     end
-    if W.ticks % 2 == 1 then local okT, errT = pcall(X.checkTrash); if not okT then log("trash check error: %s", tostring(errT)) end end
+    if W.ticks % 2 == 1 then
+        local okT, errT = pcall(X.checkTrash); if not okT then log("trash check error: %s", tostring(errT)) end
+        ta = part("trash", ta)
+    end
     if isHost() and W.owners[lvl] == MP.me and W.ticks % 3 == 0 then
         local s = buildSnap(); s.src = MP.me; W.snaps[lvl] = s
+        ta = part("snapshot", ta)
     end
     if not isHost() and W.owners[lvl] == MP.me and W.ticks % PUSH_EVERY == 0 then
         MP.send(MP.hostId, { t = "w_push", lvl = lvl, s = buildSnap() }, true)
+        ta = part("push", ta)
+    end
+    if ta - t0 > 5 then
+        W.slowTicks = (W.slowTicks or 0) + 1
+        if W.slowTicks <= 25 or W.slowTicks % 50 == 0 then
+            log("world tick %.1f ms (#%d): %s", ta - t0, W.slowTicks, #parts > 0 and table.concat(parts, ", ") or "level checks")
+        end
     end
 end
 

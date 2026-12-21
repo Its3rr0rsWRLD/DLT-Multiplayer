@@ -25,17 +25,94 @@ do
             if isValid(o) then return o end
             hit[path] = nil
         end
-        local t = miss[path]
-        if t and os.clock() - t < 10 then return nil end
+        local m = miss[path]
+        if m and os.clock() - m.at < m.wait then return nil end
         o = raw(path)
         if o ~= nil and isValid(o) then hit[path] = o; miss[path] = nil; return o end
-        miss[path] = os.clock()
+        -- a path that keeps missing is retried less and less often: 10, 20, 40 ... up to 120 s
+        miss[path] = { at = os.clock(), wait = m and math.min(m.wait * 2, 120) or 10 }
         return nil
     end
     -- "find, else load, then find again" must see the loaded object: a load forgets the misses
     if type(LoadAsset) == "function" then
         local rawLoad = LoadAsset
         LoadAsset = function(...) miss = {}; return rawLoad(...) end
+    end
+end
+-- PROFILER (test.12, user 2026-12-20 18:29: "stutters, can't tell if they're getting worse"). Wall clock from
+-- DLTHelper (DLTH_Now: sub-millisecond; on Windows os.clock is elapsed wall time too, but in whole milliseconds). Every timer, game-thread callback and game-function
+-- hook of this mod's modules is timed: over 5 ms -> "slow <file>:<line> <ms>" (first 5 per place, then every 50th).
+-- A frame longer than 60 ms -> "frame hitch" with the mod code that ran last. Every 60 s a summary line
+-- ("PROF minute: ..."), so a session's log shows whether it gets worse.
+do
+    local plog = Core.logger("DLT_MP.prof")
+    local now = (type(DLTH_Now) == "function") and DLTH_Now or function() return os.clock() * 1000 end
+    local P = { last = "-", lastAt = 0, slowN = {}, minute = { hitches = 0, worst = 0, slow = {} }, minuteAt = now(),
+        names = setmetatable({}, { __mode = "k" }) }
+    _G.DLT_PROF = P
+    local function where(fn)
+        if P.names[fn] then return P.names[fn] end
+        local ok, i = pcall(debug.getinfo, fn, "S")
+        if not ok or not i then return "?" end
+        return ((i.short_src or "?"):match("[^/\\]+$") or "?") .. ":" .. tostring(i.linedefined)
+    end
+    local function record(label, dt)
+        P.last, P.lastAt = label, now()
+        if dt <= 5 then return end
+        local n = (P.slowN[label] or 0) + 1
+        P.slowN[label] = n
+        P.minute.slow[label] = (P.minute.slow[label] or 0) + dt
+        if n <= 5 or n % 50 == 0 then plog("slow %s %.1f ms (#%d)", label, dt, n) end
+    end
+    local function timed(fn, label)
+        if type(fn) ~= "function" then return fn end
+        return function(...)
+            local t0 = now()
+            local a, b, c = fn(...)
+            record(label, now() - t0)
+            return a, b, c
+        end
+    end
+    local rawLoop, rawRun, rawHook = LoopInGameThreadWithDelay, ExecuteInGameThread, RegisterHook
+    if type(rawLoop) == "function" then
+        LoopInGameThreadWithDelay = function(ms, fn) return rawLoop(ms, timed(fn, "loop " .. where(fn))) end
+    end
+    if type(rawRun) == "function" then
+        ExecuteInGameThread = function(fn) return rawRun(timed(fn, "run " .. where(fn))) end
+    end
+    if type(rawHook) == "function" then
+        RegisterHook = function(path, pre, post, ...)
+            local short = tostring(path):match("[^:%.]+$") or tostring(path)
+            return rawHook(path, timed(pre, "hook " .. short), post and timed(post, "hook post " .. short) or post, ...)
+        end
+    end
+    -- frame hitches: a game-thread loop every tick; a gap over 60 ms is a frame that took that long
+    if type(rawLoop) == "function" then
+        rawLoop(1, function()
+            local t = now()
+            local mp = rawget(_G, "DLT_MP")
+            if P.tick and t - P.tick > 60 and not (mp and mp.loading) then
+                local gap = t - P.tick
+                P.hitches = (P.hitches or 0) + 1
+                P.minute.hitches = P.minute.hitches + 1
+                if gap > P.minute.worst then P.minute.worst = gap end
+                if P.hitches <= 30 or P.hitches % 20 == 0 then
+                    plog("frame hitch %.0f ms (#%d) - last mod code: %s, ended %.0f ms before the frame ended",
+                        gap, P.hitches, P.last, t - P.lastAt)
+                end
+            end
+            P.tick = t
+            if t - P.minuteAt >= 60000 then
+                local top, list = P.minute.slow, {}
+                for k, v in pairs(top) do list[#list + 1] = { k, v } end
+                table.sort(list, function(x, y) return x[2] > y[2] end)
+                local parts = {}
+                for i = 1, math.min(3, #list) do parts[#parts + 1] = string.format("%s %.0f ms", list[i][1], list[i][2]) end
+                plog("PROF minute: %d frame hitches (worst %.0f ms); slowest mod code: %s", P.minute.hitches, P.minute.worst,
+                    #parts > 0 and table.concat(parts, ", ") or "none over 5 ms")
+                P.minute, P.minuteAt = { hitches = 0, worst = 0, slow = {} }, t
+            end
+        end)
     end
 end
 local Settings = require("DLT.settings")
@@ -153,13 +230,16 @@ MP.event = event
 -- wraps a loop body: an error is logged the first 3 times (then every 500th), never every tick
 function MP.guard(name, fn)
     local errs = 0
-    return function(...)
+    local g = function(...)
         local ok, err = pcall(fn, ...)
         if not ok then
             errs = errs + 1
             if errs <= 3 or errs % 500 == 0 then log("%s loop error #%d: %s", name, errs, tostring(err)) end
         end
     end
+    -- the profiler names guarded loops by this name (else they would all show as this function's line)
+    if _G.DLT_PROF and _G.DLT_PROF.names then _G.DLT_PROF.names[g] = name end
+    return g
 end
 
 local function now() return os.clock() end
@@ -1532,7 +1612,12 @@ LoopInGameThreadWithDelay(10, function()
     end
     if not MP.net then return end
     local net = MP.net
+    -- breakdown for the profiler: which part of a slow pump took the time (logged over 5 ms, see PROFILER)
+    local clk = (type(DLTH_Now) == "function") and DLTH_Now or function() return os.clock() * 1000 end
+    local t0 = clk()
+    local byType = {}
     local ok, pkts = xpcall(net.poll, debug.traceback, net)
+    local tPoll = clk()
     if not ok then
         MP.netStats.pollErrors = (MP.netStats.pollErrors or 0) + 1
         if MP.netStats.pollErrors <= 3 then
@@ -1543,20 +1628,38 @@ LoopInGameThreadWithDelay(10, function()
     MP.netStats.ticks = MP.netStats.ticks + 1
     if #pkts > MP.netStats.maxBatch then MP.netStats.maxBatch = #pkts end
     for _, pkt in ipairs(pkts) do
+        local m0 = clk()
         onMessage(pkt.from, pkt.msg)
+        local ty = type(pkt.msg) == "table" and tostring(pkt.msg.t) or "?"
+        byType[ty] = (byType[ty] or 0) + (clk() - m0)
         if MP.net ~= net then break end -- the session ended inside a handler
     end
+    local tMsgs = clk()
     actionsCall("tick")
     requestsTick()
+    local tActs = clk()
     if MP.net == net then
         local okH, errH = pcall(MP.heartbeat)
         if not okH then MP.hbErrs = (MP.hbErrs or 0) + 1; if MP.hbErrs <= 3 then log("heartbeat error: %s", tostring(errH)) end end
     end
+    local tHb = clk()
     if not MP.net then return end
     if MP.devNetTick then pcall(MP.devNetTick) end
     if MP.net and MP.net.flush then
         local okF, err = pcall(MP.net.flush, MP.net)
         if not okF then log("flush error: %s", tostring(err)) end
+    end
+    local tEnd = clk()
+    if tEnd - t0 > 5 then
+        MP.pumpSlow = (MP.pumpSlow or 0) + 1
+        if MP.pumpSlow <= 25 or MP.pumpSlow % 50 == 0 then
+            local parts = {}
+            for k, v in pairs(byType) do if v >= 0.5 then parts[#parts + 1] = string.format("%s %.1f", k, v) end end
+            table.sort(parts)
+            log("net pump %.1f ms (#%d): read %.1f (%d msgs), handlers %.1f [%s], actions %.1f, heartbeat %.1f, send %.1f",
+                tEnd - t0, MP.pumpSlow, tPoll - t0, #pkts, tMsgs - tPoll, table.concat(parts, ", "), tActs - tMsgs,
+                tHb - tActs, tEnd - tHb)
+        end
     end
 end)
 
