@@ -1147,21 +1147,27 @@ local RULES = {
             return false, "plot changed"
         end,
         apply = function(actor, cur, a) local t = copy(a.st); t.p = cur.p; K.plot.apply(actor, t) end },
-    -- Count + slot sanity (user 2026-12-19 21:07: one hanging bud gave Owen 4 when clicked fast). A take names the
-    -- slot it took down; that exact slot must still hold a bud on the authority, and the rack must still have a bud
-    -- in its array. Before, any bud of the strain passed, so one visible bud could be taken again and again while
-    -- the array (the real contents) emptied behind other, still-visible buds.
+    -- Count sanity (user 2026-12-19 21:07: one hanging bud gave Owen 4 when clicked fast): every take removes one
+    -- bud from the rack's real contents (its array) on the owner, so takes never outnumber the buds.
     rack_take = { kind = "rack", take = true,
-        validate = function(cur, a)
+        -- Count-based: the owner handles take requests one at a time (that is the queue), each take removes exactly
+        -- one bud, and a take is refused only when no bud is left. A rack with 6 buds gives 6 takes, however fast
+        -- or by how many players. (test.6-9 also refused a take whose exact hanging spot was empty on the owner:
+        -- the two games can draw the buds in different spots, so Brady's own takes were refused and rolled back,
+        -- "Someone else took that bud", 2026-12-20 18:17.)
+        validate = function(cur)
             if #(cur.a or {}) == 0 then return false, "The rack is empty" end
-            if a.slot and cur.w and cur.w[a.slot] == false then return false, "Someone else took that bud" end
-            if findBud(cur, a) or (a.slot and cur.w and cur.w[a.slot]) then return true end
-            return false, "Someone else took that bud"
+            return true
         end,
         apply = function(actor, cur, a)
             local t = copy(cur)
             table.remove(t.a, findBud(cur, a) or #t.a)
             local slot = budSlot(cur, a)
+            if not slot or t.w[slot] == false then
+                -- that spot is already empty here: clear another visible bud, so the picture matches the count
+                slot = nil
+                for i = #t.w, 1, -1 do if t.w[i] then slot = i; break end end
+            end
             if slot then t.w[slot] = false end
             -- the visible buds never outnumber the real ones
             local shown = {}
