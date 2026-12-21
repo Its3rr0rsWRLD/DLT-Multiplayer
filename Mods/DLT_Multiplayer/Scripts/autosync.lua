@@ -25,21 +25,28 @@ local GM_CLS = "/Game/BP/Player/GameManager/GameManager.GameManager_C"
 local function gm() local g = Core.gameManager(); if g and g:IsValid() then return g end end
 local function gmPart(name) return function() local g = gm(); if not g then return nil end
     local c; pcall(function() c = g[name] end); if c and c:IsValid() then return c end end end
+-- every: seconds between change checks. A check exports every field as text (that IS the comparison), and on a
+-- real save the GameManager's drug log and the bank/message histories are big: checking everything twice a
+-- second made both games hitch (test.8 on Brady's save, 2026-12-19 22:09). Now one object per tick, each at its
+-- own pace; the big phone histories least often.
 local TARGETS = {
-    { k = "gm", get = gm, own = true }, -- own class only: its parent is the PLAYER Blueprint (hotbar, FOV, input)
-    { k = "ph.bills", get = gmPart("PhoneAppComponent_Bills") },
-    { k = "ph.cal", get = gmPart("Phoneapp_Component_Calendar") },
-    { k = "ph.dealers", get = gmPart("PhoneAppComponent_Dealers") },
-    { k = "ph.workers", get = gmPart("PhoneAppComponent_Workers") },
-    { k = "ph.bank", get = gmPart("PhoneAppComponent_Bank") },
-    { k = "ph.msg", get = gmPart("PhoneAppComponent_Messages") },
-    { k = "ph.haste", get = gmPart("PhoneAppComponent_HasteOrder") },
+    { k = "gm", get = gm, own = true, every = 2 }, -- own class only: its parent is the PLAYER Blueprint (hotbar, FOV, input)
+    { k = "ph.bills", get = gmPart("PhoneAppComponent_Bills"), every = 4 },
+    { k = "ph.cal", get = gmPart("Phoneapp_Component_Calendar"), every = 6 },
+    { k = "ph.dealers", get = gmPart("PhoneAppComponent_Dealers"), every = 4 },
+    { k = "ph.workers", get = gmPart("PhoneAppComponent_Workers"), every = 6 },
+    { k = "ph.bank", get = gmPart("PhoneAppComponent_Bank"), every = 6 },
+    { k = "ph.msg", get = gmPart("PhoneAppComponent_Messages"), every = 4 },
+    { k = "ph.haste", get = gmPart("PhoneAppComponent_HasteOrder"), every = 3 },
 }
 -- fields owned elsewhere (main.lua: money, level, unlocks; timesync.lua: clock and rain) or purely local visuals
 local EXCLUDE = {
     gm = { Money = true, Level = true, TimeOfDay = true, TimeSpeed = true, NextRainTime = true, RainStopTime = true,
         UnlockedItems = true, ResearchedTiers = true, UnlockedWorkers = true, PurchasedRealEstate = true,
-        UnlockedCars = true, UnlockedAreas = true, DefaultItems = true },
+        UnlockedCars = true, UnlockedAreas = true, DefaultItems = true,
+        -- holds each property's runtime preview picture (a per-machine transient texture): its text changes all
+        -- the time on the host, so it was re-sent and re-written over and over
+        CustomRealEstateInfo = true },
 }
 -- synced, but not compared by the checker: each game makes its own runtime preview picture for a property
 -- (/Engine/Transient texture), so the text can never match; the property names inside still sync
@@ -89,6 +96,13 @@ local function snapshot(o, mode)
     if not s then log("snapshot failed: %s", tostring(err)); return nil end
     return s
 end
+-- only the named fields (DLTHelper's third argument: comma-separated names)
+local function snapshotNames(o, mode, names)
+    local a = addr(o); if not a then return nil end
+    local s, err = DLTH_Snapshot(a, mode, table.concat(names, ","))
+    if not s then log("snapshot failed: %s", tostring(err)); return nil end
+    return s
+end
 
 ----------------------------------------------------------------- 1. joiner simulation off
 local blockedAll = false
@@ -123,49 +137,66 @@ AS.blockAll = blockAll
 ----------------------------------------------------------------- 2. host: send what changed
 local hostLast = {}      -- k -> { addr, hashes = {name=hash} }
 local hostCheckAt = 0
-local function hostTick()
-    if not next(MP.peers or {}) then return end
-    for _, tg in ipairs(TARGETS) do
-        local o = tg.get()
-        if o then
-            local a = addr(o)
-            local hs = snapshot(o, tg.own and "hash:own" or "hash")
-            if hs then
-                local last = hostLast[tg.k]
-                if not last or last.addr ~= a then last = { addr = a, hashes = {} }; hostLast[tg.k] = last end
-                local h = parse(hs)
-                local changed = {}
-                for name, v in pairs(h) do
-                    if last.hashes[name] ~= v and not excluded(tg.k, name) then changed[#changed + 1] = name end
-                end
-                if #changed > 0 then
-                    local txt = parse(snapshot(o, tg.own and "text:own" or "text"))
-                    local names = {}
-                    for _, n in ipairs(changed) do if txt[n] then names[#names + 1] = n end end
-                    table.sort(names)
-                    if #names > 0 then
-                        MP.broadcast({ t = "as", k = tg.k, p = pack(txt, names) }, true)
-                        AS.sent = AS.sent + 1
-                        if AS.sent <= 30 or AS.sent % 200 == 0 then
-                            log("host: %s sent %d field(s)%s", tg.k, #names, #names <= 6 and (": " .. table.concat(names, ", ")) or "")
-                        end
-                    end
-                    for _, n in ipairs(changed) do last.hashes[n] = h[n] end
-                end
-            end
+local checkedAt = {}     -- k -> when its fields were last compared (hostTick)
+local nextIdx, checkIdx = 1, 0
+local function hostCheck(tg)
+    local o = tg.get()
+    if not o then return end
+    local a = addr(o)
+    local hs = snapshot(o, tg.own and "hash:own" or "hash")
+    if not hs then return end
+    local last = hostLast[tg.k]
+    if not last or last.addr ~= a then last = { addr = a, hashes = {} }; hostLast[tg.k] = last end
+    local h = parse(hs)
+    local changed = {}
+    for name, v in pairs(h) do
+        if last.hashes[name] ~= v and not excluded(tg.k, name) then changed[#changed + 1] = name end
+    end
+    if #changed == 0 then return end
+    table.sort(changed)
+    -- only the changed fields are exported as text (a full second export of every field doubled the cost)
+    local txt = parse(snapshotNames(o, tg.own and "text:own" or "text", changed))
+    local names = {}
+    for _, n in ipairs(changed) do if txt[n] then names[#names + 1] = n end end
+    if #names > 0 then
+        MP.broadcast({ t = "as", k = tg.k, p = pack(txt, names) }, true)
+        AS.sent = AS.sent + 1
+        if AS.sent <= 30 or AS.sent % 200 == 0 then
+            log("host: %s sent %d field(s)%s", tg.k, #names, #names <= 6 and (": " .. table.concat(names, ", ")) or "")
         end
     end
-    -- 3. fingerprints for the checker (after this tick's changes, on the same reliable channel)
+    for _, n in ipairs(changed) do last.hashes[n] = h[n] end
+end
+local function hostTick()
+    if not next(MP.peers or {}) then return end
+    -- one object per tick (500 ms): the first one whose own interval has passed
+    for _ = 1, #TARGETS do
+        local tg = TARGETS[nextIdx]
+        nextIdx = nextIdx % #TARGETS + 1
+        if not hostLast[tg.k] or now() - (checkedAt[tg.k] or -100) >= (tg.every or 2) then
+            checkedAt[tg.k] = now()
+            local t0 = os.clock()
+            hostCheck(tg)
+            local ms = (os.clock() - t0) * 1000
+            AS.slowest = math.max(AS.slowest or 0, ms)
+            if ms > 4 then
+                AS.slow = (AS.slow or 0) + 1
+                if AS.slow <= 20 or AS.slow % 100 == 0 then log("host: checking %s took %.1f ms (#%d)", tg.k, ms, AS.slow) end
+            end
+            break
+        end
+    end
+    -- 3. fingerprints for the checker: one object every 5 s, in turn (from what was already hashed: no export)
     if now() - hostCheckAt >= 5 then
         hostCheckAt = now()
-        for _, tg in ipairs(TARGETS) do
-            local last = hostLast[tg.k]
-            if last then
-                local names = {}
-                for n in pairs(last.hashes) do if not excluded(tg.k, n) then names[#names + 1] = n end end
-                table.sort(names)
-                MP.broadcast({ t = "as_h", k = tg.k, p = pack(last.hashes, names) }, true)
-            end
+        checkIdx = checkIdx % #TARGETS + 1
+        local tg = TARGETS[checkIdx]
+        local last = hostLast[tg.k]
+        if last then
+            local names = {}
+            for n in pairs(last.hashes) do if not excluded(tg.k, n) then names[#names + 1] = n end end
+            table.sort(names)
+            MP.broadcast({ t = "as_h", k = tg.k, p = pack(last.hashes, names) }, true)
         end
     end
 end
@@ -188,7 +219,15 @@ local function joinerApply()
                 for n in pairs(p) do if not excluded(tg.k, n) then names[#names + 1] = n end end
                 table.sort(names)
                 local a = addr(o)
+                local t0 = os.clock()
                 local written, failed = DLTH_ImportMany(a, pack(p, names), tg.own == true)
+                local ms = (os.clock() - t0) * 1000
+                if ms > 4 then
+                    AS.slow = (AS.slow or 0) + 1
+                    if AS.slow <= 20 or AS.slow % 100 == 0 then
+                        log("joiner: writing %s (%s) took %.1f ms", tg.k, #names <= 4 and table.concat(names, ",") or (#names .. " fields"), ms)
+                    end
+                end
                 AS.writes = AS.writes + (tonumber(written) or 0)
                 if failed and failed ~= "" then
                     for f in failed:gmatch("[^,]+") do

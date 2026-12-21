@@ -172,11 +172,15 @@ namespace
         if (lua.get_stack_size() >= 1 && lua.is_string()) mode = std::string(lua.get_string());
         bool own_only = false;
         if (mode.size() > 4 && mode.compare(mode.size() - 4, 4, ":own") == 0) { own_only = true; mode.resize(mode.size() - 4); }
+        // optional third argument: only these fields ("A,B,C")
+        std::string only;
+        if (lua.get_stack_size() >= 1 && lua.is_string()) only = "," + std::string(lua.get_string()) + ",";
         UObject* obj = object_at(address);
         if (!obj) return push_error(lua, "no live object at that address");
         std::string out;
         for (FProperty* p : game_props(obj, own_only))
         {
+            if (!only.empty() && only.find("," + narrow(p->GetName().c_str()) + ",") == std::string::npos) continue;
             if (!out.empty()) out += REC;
             out += narrow(p->GetName().c_str());
             out += SEP;

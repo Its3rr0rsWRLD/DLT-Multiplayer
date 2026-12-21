@@ -89,9 +89,19 @@ local SF = {
 St.SF = SF
 
 -- struct userdata -> plain table (JSON-safe)
+-- lightRead: only the strain's identity (what strainId compares). The stream's every-second comparison reads every
+-- station; a full strain is ~12 property reads plus a path lookup per bud, 12 per drying rack, and made single
+-- stations cost 10-20 ms (test.9 work, 2026-12-20). The full read happens when a station is actually sent.
+local lightRead = false
 local function readStrain(s)
     if s == nil then return nil end
     local t = {}
+    if lightRead then
+        pcall(function() t.n = str(s[SF.name]) end)
+        pcall(function() t.g = str(s[SF.gid]) end)
+        pcall(function() t.q = math.tointeger(num(s[SF.q])) or 0 end)
+        return t
+    end
     pcall(function() t.n = str(s[SF.name]) end)
     pcall(function() t.gs = num(s[SF.gs]) end)
     pcall(function() t.y = math.tointeger(num(s[SF.y])) or 0 end)
@@ -598,15 +608,42 @@ local function fieldHashes(actor)
     return out
 end
 St.check = { sent = 0, compared = 0, diffs = {}, seen = {} }
+-- the automatic fields minus the ones that count up every second on both machines (growth, water, drying...):
+-- comparing the whole text re-sent EVERY station EVERY second (test.8 lag, 2026-12-19 22:09). The kinds' own
+-- differs() still compare those values with their tolerances, and every station is re-sent every 15 s anyway.
+local stableMemo, stableN = {}, 0
+local function stable(x)
+    if type(x) ~= "string" then return x end
+    local s = stableMemo[x]
+    if s then return s end
+    if stableN >= 2000 then stableMemo, stableN = {}, 0 end
+    stableN = stableN + 1
+    local keep = {}
+    for rec in (x .. GREC):gmatch("(.-)" .. GREC) do
+        local name = rec:match("^(.-)" .. GSEP)
+        if name and not CHECK_SKIP[name] then keep[#keep + 1] = rec end
+    end
+    s = table.concat(keep, GREC)
+    stableMemo[x] = s
+    return s
+end
 local function differs(kind, a, b)
     if K[kind].differs(a, b) then return true end
-    return (a and a.x) ~= (b and b.x)
+    -- automatic fields only when both reads carry them (the every-second reads don't: see St.read)
+    if a and b and a.x and b.x then return stable(a.x) ~= stable(b.x) end
+    return false
 end
+St.genRead = function(actor) return genRead(actor) end
 
-function St.read(actor, kind)
+-- full = also the automatic fields (t.x). Exporting them for every station every second took 50-100 ms per pass
+-- on the host (test.8 lag spikes, 2026-12-19 22:15), so the every-second reads are the kinds' own cheap reads and
+-- t.x is added only when a station is sent, plus a few stations per second in turn (flush).
+function St.read(actor, kind, full, light)
+    lightRead = light == true
     local ok, t = pcall(K[kind].read, actor)
+    lightRead = false
     if ok then
-        if t then pcall(function() t.x = genRead(actor) end) end
+        if t and full then pcall(function() t.x = genRead(actor) end) end
         return t
     end
     log("read %s failed: %s", kind, tostring(t))
@@ -667,7 +704,7 @@ end
 -- (at most twice a second): no full FindAllOf scan per stream tick.
 local index, indexTime = {}, -100
 local function reindex(force)
-    if not force and now() - indexTime < 5 then return index end
+    if not force and now() - indexTime < 20 then return index end -- a full scan of every station class (~20 ms on a test save); a missing key forces one
     if force and now() - indexTime < 0.5 then return index end
     indexTime = now()
     index = {}
@@ -743,7 +780,7 @@ end
 
 -- Authority: stream one station right now (after an action), with a new version.
 local function publish(key, e, to)
-    local t = St.read(e.actor, e.kind)
+    local t = St.read(e.actor, e.kind, true)
     if not t then return end
     local v = A.stamp(ekey(key))
     sent[key] = { t = t, at = now() }
@@ -753,7 +790,12 @@ local function publish(key, e, to)
 end
 
 local BATCH = 24
-local function flush(full)
+-- slice, slices: only every slices-th station, starting at slice (1-based). The stations' own every-second reads
+-- cost 15-30 ms per pass on the host (Lua property reads, ~30 stations: test.9 work, 2026-12-20), so the pass is
+-- split over four 250 ms ticks. A full send (new player) still covers every slice.
+local fullLeft = 0
+local prof = { read = 0, send = 0, out = 0, sends = 0, worstMs = 0, worst = "" } -- the last flush call's timing
+local function flush(full, slice, slices)
     local lv = level()
     if not St.isAuthority(lv) then return end
     local n, set = othersInLevel(lv)
@@ -764,34 +806,70 @@ local function flush(full)
     end
     for peer, seen in pairs(audience) do if now() - seen > 10 then audience[peer] = nil end end
     if n == 0 then sent = {}; return end
+    if slices then
+        if full then fullLeft = slices end
+        full = fullLeft > 0
+        if fullLeft > 0 then fullLeft = fullLeft - 1 end
+    end
+    local keys = {}
+    for key in pairs(reindex()) do keys[#keys + 1] = key end
+    table.sort(keys)
     local u, vv, count = {}, {}, 0
     local function out()
         if count > 0 then sendStates(u, vv); stats.sent = stats.sent + count end
         u, vv, count = {}, {}, 0
     end
-    for key, e in pairs(reindex()) do
-        if valid(e.actor) then
-            local t = St.read(e.actor, e.kind)
+    prof = { read = 0, send = 0, out = 0, sends = 0, worstMs = 0, worst = "" }
+    local budget = slices and 1 or 4 -- stations whose automatic fields are compared this pass (in turn, see St.read)
+    local idx = reindex()
+    for i, key in ipairs(keys) do
+        local e = idx[key]
+        if e and valid(e.actor) and (not slices or (i - 1) % slices == slice - 1) then
+            local c0 = os.clock()
+            local t = St.read(e.actor, e.kind, false, true) -- light: strains as identity only
             local last = sent[key]
-            if t and (full or not last or differs(e.kind, last.t, t) or now() - last.at > 15) then
+            -- the safety resend: 45 s (was 15 s: a full read + send of every station; the checker and the
+            -- automatic-field rotation catch drift now)
+            local send = t and (full or not last or differs(e.kind, last.t, t) or now() - last.at > 45)
+            if t and not send and budget > 0 and now() - (last.xAt or 0) >= 5 then
+                budget = budget - 1
+                last.xAt = now()
+                local x = genRead(e.actor)
+                if stable(x) ~= stable(last.t.x) then send = true; t.x = x end
+            end
+            if send then
+                local x = t.x
+                t = St.read(e.actor, e.kind, true) or t -- the full state goes out (whole strains + automatic fields)
+                if x and not t.x then t.x = x end
+                if not t.x then t.x = genRead(e.actor) end
                 u[key] = t; vv[key] = A.stamp(ekey(key)); count = count + 1
                 sent[key] = { t = t, at = now() }
                 if count >= BATCH then out() end
+                prof.sends = prof.sends + 1
             end
+            local ms = (os.clock() - c0) * 1000
+            if send then prof.send = prof.send + ms else prof.read = prof.read + ms end
+            if ms > prof.worstMs then prof.worstMs, prof.worst = ms, e.kind .. " " .. key .. (send and " (sent)" or "") end
         end
     end
+    local s0 = os.clock()
     out()
+    prof.out = (os.clock() - s0) * 1000
 end
 St.flush = flush
 
 local function remember(key, e) known[key] = St.read(e.actor, e.kind) end
+local appliedX = {} -- receiver: [key] = automatic fields last written here
 
 -- Receiver: write a station state if the local one is off by more than the tolerance.
 local function applyState(key, t)
     local e = find(key)
     if not (e and e.kind == t.k) then return end
     local cur = St.read(e.actor, e.kind)
-    if cur and differs(e.kind, cur, t) then
+    -- the automatic fields: written when they changed since the last state applied here
+    local xNew = t.x ~= nil and stable(t.x) ~= stable(appliedX[key])
+    if cur and (differs(e.kind, cur, t) or xNew) then
+        if t.x then appliedX[key] = t.x end
         St.apply(e.actor, e.kind, t)
         stats.applied = stats.applied + 1
         tr("applied %s %s", e.kind, key)
@@ -824,16 +902,22 @@ local function budCount(e)
     local t = St.read(e.actor, "rack")
     return t and type(t.a) == "table" and #t.a or nil
 end
-local checkAt = 0
+-- a few stations per second in turn (a burst over every station cost tens of ms on a big save)
+local checkQueue = {}
 local function sendChecks()
-    if now() - checkAt < 5 then return end
-    checkAt = now()
     local lv = level()
     if othersInLevel(lv) == 0 then return end
-    local h = {}
-    for key, e in pairs(reindex()) do
-        if valid(e.actor) then h[key] = { f = fieldHashes(e.actor), n = budCount(e) } end
+    if #checkQueue == 0 then
+        for key in pairs(reindex()) do checkQueue[#checkQueue + 1] = key end
+        if #checkQueue == 0 then return end
     end
+    local h, n = {}, 0
+    while #checkQueue > 0 and n < 2 do -- 2 per call: each one is a full field export
+        local key = table.remove(checkQueue)
+        local e = reindex()[key]
+        if e and valid(e.actor) then h[key] = { f = fieldHashes(e.actor), n = budCount(e) }; n = n + 1 end
+    end
+    if n == 0 then return end
     St.check.sent = St.check.sent + 1
     MP.toAll({ t = "st_h", lv = lv, h = h })
 end
@@ -854,16 +938,19 @@ local function onChecks(from, m)
         end
     end
     St.check.compared = St.check.compared + 1
-    local seen = {}
-    for key, d in pairs(diffs) do
-        seen[key] = d
-        if St.check.seen[key] == d and St.check.diffs[key] ~= d then
-            log("OUT OF SYNC station %s: %s", key, d)
-            St.check.diffs[key] = d
+    -- each message carries a few stations: only those are updated (seen twice in a row = logged)
+    for key in pairs(m.h) do
+        local d = diffs[key]
+        if d then
+            if St.check.seen[key] == d and St.check.diffs[key] ~= d then
+                log("OUT OF SYNC station %s: %s", key, d)
+                St.check.diffs[key] = d
+            end
+        else
+            St.check.diffs[key] = nil
         end
+        St.check.seen[key] = d
     end
-    for key in pairs(St.check.diffs) do if not seen[key] then St.check.diffs[key] = nil end end
-    St.check.seen = seen
 end
 St.sendChecks, St.onChecks = sendChecks, onChecks
 
@@ -1433,6 +1520,25 @@ end)
     if Core.readFile(Core.DATA .. "stations_off.txt") then log("disabled by DLT_Data/stations_off.txt"); return end
     local spawnHooked, lastGm = false, nil
     St.registerCommands()
+    -- the authority's state stream and checker, a quarter of the stations per 250 ms tick (timed: anything over
+    -- 4 ms is logged)
+    local slice = 0
+    LoopInGameThreadWithDelay(250, MP.guard("stations stream", function()
+        if not active() or not St.isAuthority(level()) then return end
+        slice = slice % 4 + 1
+        local t0 = os.clock()
+        flush(false, slice, 4)
+        if slice == 1 then sendChecks() end
+        local ms = (os.clock() - t0) * 1000
+        if ms > 4 then
+            St.slow = (St.slow or 0) + 1
+            if St.slow <= 20 or St.slow % 100 == 0 then
+                local p = prof
+                log("station slice took %.1f ms (#%d): compare %.1f, %d sent %.1f, out %.1f, worst %s %.1f ms",
+                    ms, St.slow, p.read, p.sends, p.send, p.out, p.worst, p.worstMs)
+            end
+        end
+    end))
     LoopInGameThreadWithDelay(1000, MP.guard("stations", function()
         if not active() then return end
         local gm = Core.gameManager()
@@ -1449,8 +1555,7 @@ end)
         local lv = level()
         if lv ~= lastLevel then reset(); lastLevel = lv; reindex(true) end
         if St.isAuthority(lv) then
-            flush(false)
-            sendChecks()
+            -- the state stream runs in quarter slices on its own 250 ms loop (below)
         else
             -- racks: remember what hangs there (takes/hangs are counted against it)
             for key, e in pairs(reindex()) do
@@ -1461,10 +1566,22 @@ end)
         end
         local t = now()
         for addr, at in pairs(assigned) do if t - at > 30 then assigned[addr] = nil end end
-        -- growing plants keep growing on every screen (user 2026-12-19 19:43): the synced progress turned into
-        -- the plant's size once a second, on every machine (only the planter's game animates it by itself)
-        for _, e in pairs(reindex()) do
-            if e.kind == "plot" and valid(e.actor) then
+    end))
+    -- growing plants keep growing on every screen (user 2026-12-19 19:43): the synced progress turned into the
+    -- plant's size, on every machine (only the planter's game animates it by itself). A quarter of the pots per
+    -- 250 ms tick: all of them in one pass cost tens of ms each second (lag spikes on both games, test.8).
+    local plantSlice = 0
+    LoopInGameThreadWithDelay(250, MP.guard("stations plants", function()
+        if not active() or lastGm == nil then return end
+        plantSlice = plantSlice % 4 + 1
+        local t0 = os.clock()
+        local keys = {}
+        for key, e in pairs(reindex()) do if e.kind == "plot" then keys[#keys + 1] = key end end
+        table.sort(keys)
+        local idx = reindex()
+        for i, key in ipairs(keys) do
+            local e = idx[key]
+            if (i - 1) % 4 == plantSlice - 1 and e and valid(e.actor) then
                 pcall(function()
                     local a = e.actor
                     local g = math.tointeger(num(a.GrowthStage)) or 0
@@ -1472,6 +1589,11 @@ end)
                     else pollenRule(a, g) end -- empty pot: no leftover particles
                 end)
             end
+        end
+        local ms = (os.clock() - t0) * 1000
+        if ms > 4 then
+            St.slowPlants = (St.slowPlants or 0) + 1
+            if St.slowPlants <= 20 or St.slowPlants % 100 == 0 then log("plant slice took %.1f ms (#%d)", ms, St.slowPlants) end
         end
     end))
     LoopInGameThreadWithDelay(100, MP.guard("stations recheck", function()
